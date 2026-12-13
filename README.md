@@ -2,6 +2,8 @@
 
 GitHub Desk 是一款用 Python 和 PyQt5 编写的中文桌面工具，可以浏览 Git 提交分支图、管理 GitHub 仓库和处理 Issues。
 
+安装下方依赖后，双击 `start.bat` 或运行 `python app.py` 可打开集成 Codex 会话管理的控制台。实时监控和会话排行只列出过去 72 小时有活动的对话，两个页面同步支持按最后使用时间、上下文占用率和累计 Token 用量降序排列。上下文占用率取最近一次输入 Token 数除以模型窗口，累计用量覆盖整段会话。模型统计、技能库和 GitHub 仓库也可从顶部导航进入。
+
 ## 在 Windows 上运行
 
 安装 Git 和 Python 后，在 PowerShell 中运行以下命令。项目已在 Python 3.13 上测试。
