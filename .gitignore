@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 github_token.txt
 .env
+boss-page.png
+boss-app-smoke.png
+ui-*.png

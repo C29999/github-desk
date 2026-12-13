@@ -3,10 +3,10 @@
 """Codex 控制台。
 
 五个页面：
-  实时监控  —— 当前会话的 token 消耗、输出速率、上下文占用
+  会话监控  —— 当前会话的 token 消耗、输出速率、上下文占用（含会话排行）
   模型统计  —— 按模型聚合全部历史会话的 token 用量
-  会话排行  —— 按用量排序的会话列表
   技能库    —— 本地 skills 一览
+  BOSS 投递 —— 内嵌 BOSS 直聘，按嵌入式方向和薪资筛选后发起沟通
   GitHub    —— 内嵌仓库管理与提交分支图（复用 github_manager）
 """
 
@@ -21,10 +21,10 @@ import time
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
-from statistics import median
 
 from PyQt5.QtCore import (
     QEasingCurve,
+    QPoint,
     QPointF,
     QPropertyAnimation,
     QRectF,
@@ -32,12 +32,14 @@ from PyQt5.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QVariantAnimation,
     pyqtProperty,
     pyqtSignal,
 )
 from PyQt5.QtGui import (
     QColor,
     QFont,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -55,10 +57,13 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListView,
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QShortcut,
     QSizePolicy,
+    QSplitter,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
@@ -68,6 +73,13 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+try:
+    from boss_delivery import BossDeliveryPage
+    BOSS_IMPORT_ERROR = ""
+except Exception as exc:  # PyQtWebEngine 缺失时保留其他页面可用
+    BossDeliveryPage = None
+    BOSS_IMPORT_ERROR = str(exc)
 
 APP_DIR = Path(__file__).resolve().parent
 GITHUB_DIR = APP_DIR / "github"
@@ -162,6 +174,7 @@ class SessionData:
         self.total = {}
         self.last = {}
         self.started = None
+        self.snippet = ""
         self.last_ts = None
         self._prev_output = None
         self._prev_ts = None
@@ -201,8 +214,20 @@ class SessionData:
                 self.effort = payload["effort"]
             return True
 
+        if kind == "response_item" and not self.snippet:
+            if payload.get("type") == "message" and payload.get("role") == "user":
+                text = _extract_user_text(payload)
+                if text:
+                    self.snippet = text
+                    return True
+
         if kind == "event_msg":
             etype = payload.get("type")
+            if etype == "user_message" and not self.snippet:
+                text = (payload.get("message") or "").strip()
+                if text:
+                    self.snippet = elide(text, 160)
+                    return True
             if etype == "task_started":
                 self.turns += 1
                 self.started = self.started or ts
@@ -463,9 +488,127 @@ class UsageScanner(QThread):
             self.done.emit([])
 
 
+class SessionReader(QThread):
+    """Read a consistent prefix; the live tail resumes at the same byte offset."""
+
+    def __init__(self, path, parent):
+        super().__init__(parent)
+        self.data = SessionData(path)
+        self.offset = 0
+        self.partial = b""
+        self.error = ""
+
+    def run(self):
+        try:
+            with self.data.path.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                while self.offset < size and not self.isInterruptionRequested():
+                    block = stream.read(min(256 * 1024, size - self.offset))
+                    if not block:
+                        break
+                    self.offset += len(block)
+                    lines = (self.partial + block).split(b"\n")
+                    self.partial = lines.pop()
+                    self.data.feed_lines(line.decode("utf-8", errors="replace") for line in lines)
+        except (OSError, ValueError) as exc:
+            self.error = str(exc)
+
+
 # ---------------------------------------------------------------------------
 # 组件
 # ---------------------------------------------------------------------------
+
+class SessionMenuItem(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        return QSize(280, 52)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = option.rect.adjusted(4, 2, -4, -2)
+        painter.setClipRect(rect)
+        active = option.state & (QStyle.State_Selected | QStyle.State_MouseOver)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#e4f2ed") if active else QColor("#ffffff"))
+        painter.drawRoundedRect(rect, 6, 6)
+        title, detail = index.data(Qt.UserRole + 1)
+        box = rect.adjusted(12, 3, -12, -3)
+        font = option.font
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(INK))
+        painter.drawText(box.adjusted(0, 0, 0, -18), Qt.AlignLeft | Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(title, Qt.ElideRight, box.width()))
+        font.setBold(False)
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(QColor(DIM))
+        painter.drawText(box.adjusted(0, 20, 0, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(detail, Qt.ElideRight, box.width()))
+        painter.restore()
+
+
+class SessionPicker(QComboBox):
+    popupClosed = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("sessionPicker")
+        view = QListView()
+        view.setMouseTracking(True)
+        view.setUniformItemSizes(True)
+        view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setView(view)
+        self.setItemDelegate(SessionMenuItem(view))
+        self.setMaxVisibleItems(6)
+        self.setMinimumHeight(38)
+        self.setCursor(Qt.PointingHandCursor)
+        self.turn = QVariantAnimation(self)
+        self.turn.setStartValue(0.0)
+        self.turn.setEndValue(180.0)
+        self.turn.setDuration(150)
+        self.turn.setEasingCurve(QEasingCurve.OutCubic)
+        self.turn.valueChanged.connect(lambda _: self.update())
+        self.slide = QPropertyAnimation(self)
+        self.slide.setPropertyName(b"pos")
+        self.slide.setDuration(150)
+        self.slide.setEasingCurve(QEasingCurve.OutCubic)
+
+    def showPopup(self):
+        if not self.count():
+            return
+        super().showPopup()
+        self.turn.setDirection(QVariantAnimation.Forward)
+        self.turn.start()
+        popup = self.view().window()
+        if popup.windowType() == Qt.Popup:
+            end = popup.pos()
+            offset = -5 if end.y() >= self.mapToGlobal(QPoint()).y() else 5
+            self.slide.stop()
+            self.slide.setTargetObject(popup)
+            self.slide.setStartValue(end + QPoint(0, offset))
+            self.slide.setEndValue(end)
+            self.slide.start()
+
+    def hidePopup(self):
+        self.slide.stop()
+        super().hidePopup()
+        self.turn.setDirection(QVariantAnimation.Backward)
+        self.turn.start()
+        self.popupClosed.emit()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(self.width() - 17, self.height() / 2)
+        painter.rotate(self.turn.currentValue() or 0)
+        painter.setPen(QPen(QColor(ACCENT), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath(QPointF(-4, -2))
+        path.lineTo(0, 2)
+        path.lineTo(4, -2)
+        painter.drawPath(path)
+
 
 class Card(QFrame):
     def __init__(self, title: str, value: str = "—", sub: str = "", bar: bool = False):
@@ -774,16 +917,16 @@ class SkillCard(QFrame):
 
 class MainWindow(QMainWindow):
     NAV = [
-        ("monitor", "实时监控"),
+        ("monitor", "会话监控"),
         ("models", "模型统计"),
-        ("ranking", "会话排行"),
         ("skills", "技能库"),
+        ("boss", "BOSS 投递"),
         ("github", "GitHub 仓库"),
     ]
 
     def __init__(self, watch: Path | None = None):
         super().__init__()
-        self.setWindowTitle("Codex 控制台 · Token 监控与 GitHub 仓库")
+        self.setWindowTitle("Codex 控制台 · Token 监控、GitHub 与 BOSS 投递")
         self.setMinimumSize(1024, 660)
         area = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1500, area.width() - 32), min(900, area.height() - 52))
@@ -796,6 +939,9 @@ class MainWindow(QMainWindow):
         self.summaries: list = []
         self.cache: dict = {}
         self._scan_thread = None
+        self._readers = set()
+        self._active_reader = None
+        self._refresh_after_popup = False
         self._last_scan = 0.0
         self._built_version = -1
         self._tick = 0
@@ -803,6 +949,7 @@ class MainWindow(QMainWindow):
         self.explicit_watch = watch.resolve() if watch and watch.is_file() else None
         self.gh_window = None
         self.gh_widget = None
+        self.boss_page = None
 
         self._build_ui()
         self._apply_style()
@@ -862,11 +1009,11 @@ class MainWindow(QMainWindow):
 
         self.page_monitor = self._build_monitor_page()
         self.page_models = self._build_models_page()
-        self.page_ranking = self._build_ranking_page()
         self.page_skills = self._build_skills_page()
+        self.page_boss = self._build_boss_page()
         self.page_github = self._build_github_page()
-        for page in (self.page_monitor, self.page_models, self.page_ranking,
-                     self.page_skills, self.page_github):
+        for page in (self.page_monitor, self.page_models, self.page_skills,
+                     self.page_boss, self.page_github):
             self.stack.addWidget(page)
 
         bottom = QFrame()
@@ -906,7 +1053,8 @@ class MainWindow(QMainWindow):
         return page, layout, subtitle
 
     def _build_monitor_page(self):
-        page, layout, _ = self._page_shell("实时监控", "当前会话的 Token 消耗与输出速度")
+        page, layout, _ = self._page_shell(
+            "会话监控", "近三天活动会话 · 选中左侧会话查看 Token 与速率明细")
         header = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(2)
@@ -921,26 +1069,29 @@ class MainWindow(QMainWindow):
         header.addWidget(QLabel("近三天"))
         self.monitor_sort = self._sort_selector()
         header.addWidget(self.monitor_sort)
-        self.session_combo = QComboBox()
+        self.session_combo = SessionPicker()
         self.session_combo.setMinimumWidth(280)
         self.session_combo.setMaximumWidth(500)
         self.session_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.session_combo.setPlaceholderText("正在读取会话…")
         self.session_combo.setAccessibleName("近三天使用过的会话")
         self.session_combo.currentIndexChanged.connect(self._combo_changed)
+        self.session_combo.popupClosed.connect(self._popup_closed, Qt.QueuedConnection)
         header.addWidget(self.session_combo, 1)
         layout.addLayout(header)
 
-        cards = QHBoxLayout()
-        cards.setSpacing(14)
+        self.cards_grid = QGridLayout()
+        self.cards_grid.setHorizontalSpacing(12)
+        self.cards_grid.setVerticalSpacing(10)
         self.card_total = Card("累计消耗", "—", "输入 — · 输出 —")
         self.card_total.setObjectName("leadCard")
         self.card_ctx = Card("上下文占用", "—", "— / —", bar=True)
         self.card_rate = Card("输出速率", "—", "均值 — · 缓存命中 —")
         self.card_turn = Card("会话规模", "—", "— 轮 · — 次请求")
-        for card in (self.card_total, self.card_ctx, self.card_rate, self.card_turn):
-            cards.addWidget(card)
-        layout.addLayout(cards)
+        self.cards = [self.card_total, self.card_ctx, self.card_rate, self.card_turn]
+        for index, card in enumerate(self.cards):
+            self.cards_grid.addWidget(card, 0, index)
+        layout.addLayout(self.cards_grid)
 
         chart_card = QFrame()
         chart_card.setObjectName("card")
@@ -952,11 +1103,10 @@ class MainWindow(QMainWindow):
         chart_layout.addWidget(chart_title)
         self.chart = RateChart()
         chart_layout.addWidget(self.chart)
-        layout.addWidget(chart_card, 1)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
-            ["时间", "输入 Token", "缓存命中", "输出 Token", "上下文占比", "速率（Token/秒）"])
+            ["时间", "输入 Token", "缓存命中", "输出 Token", "上下文占比", "速率"])
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
@@ -968,7 +1118,80 @@ class MainWindow(QMainWindow):
         for col in range(6):
             self.table.horizontalHeaderItem(col).setTextAlignment(
                 (Qt.AlignRight if col else Qt.AlignLeft) | Qt.AlignVCenter)
-        layout.addWidget(self.table, 1)
+        side = QFrame()
+        side.setObjectName("card")
+        side.setMinimumWidth(360)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(14, 12, 14, 12)
+        side_layout.setSpacing(8)
+        tools = QHBoxLayout()
+        self.rank_count = QLabel("会话列表")
+        self.rank_count.setObjectName("sectionTitle")
+        tools.addWidget(self.rank_count)
+        tools.addStretch(1)
+        self.rank_search = QLineEdit()
+        self.rank_search.setPlaceholderText("搜索会话、模型或目录")
+        self.rank_search.setAccessibleName("搜索会话、模型或目录")
+        self.rank_search.setFixedWidth(190)
+        self.rank_search.setClearButtonEnabled(True)
+        self.rank_search.textChanged.connect(self._filter_ranking)
+        tools.addWidget(self.rank_search)
+        side_layout.addLayout(tools)
+
+        self.ranking = QTableWidget(0, 4)
+        self.ranking.setObjectName("rankTable")
+        self.ranking.setHorizontalHeaderLabels(
+            ["排名", "会话 / 最近使用", "上下文占用", "Token 用量"])
+        self.ranking.setShowGrid(False)
+        self.ranking.setWordWrap(False)
+        self.ranking.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.ranking.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.ranking.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ranking.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.ranking.verticalHeader().hide()
+        self.ranking.verticalHeader().setDefaultSectionSize(58)
+        rank_header = self.ranking.horizontalHeader()
+        rank_header.setSectionResizeMode(QHeaderView.Fixed)
+        rank_header.setSectionResizeMode(1, QHeaderView.Stretch)
+        for col, width in [(0, 44), (2, 92), (3, 126)]:
+            self.ranking.setColumnWidth(col, width)
+        for col, align in enumerate([Qt.AlignCenter, Qt.AlignLeft, Qt.AlignRight, Qt.AlignRight]):
+            self.ranking.horizontalHeaderItem(col).setTextAlignment(align | Qt.AlignVCenter)
+        for col in (1, 3):
+            self.ranking.setItemDelegateForColumn(col, RankingDetail(self.ranking))
+        self.ranking.cellClicked.connect(self._visit_ranked_session)
+        self.ranking.cellDoubleClicked.connect(self._visit_ranked_session)
+        for key in (Qt.Key_Return, Qt.Key_Enter):
+            shortcut = QShortcut(QKeySequence(key), self.ranking, context=Qt.WidgetShortcut)
+            shortcut.activated.connect(
+                lambda: self._visit_ranked_session(self.ranking.currentRow(), 0))
+        side_layout.addWidget(self.ranking, 1)
+
+        self.rank_empty = QLabel("正在读取会话…")
+        self.rank_empty.setAlignment(Qt.AlignCenter)
+        self.rank_empty.setObjectName("placeholder")
+        side_layout.addWidget(self.rank_empty, 1)
+        self.rank_summary = QLabel("")
+        self.rank_summary.setObjectName("rankSummary")
+        side_layout.addWidget(self.rank_summary)
+        self.ranking.hide()
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(12)
+        right_layout.addWidget(chart_card, 2)
+        right_layout.addWidget(self.table, 3)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(side)
+        self.splitter.addWidget(right)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([430, 1010])
+        layout.addWidget(self.splitter, 1)
+        self._arrange_cards()
         return page
 
     def _build_models_page(self):
@@ -1037,68 +1260,6 @@ class MainWindow(QMainWindow):
         layout.addLayout(body, 1)
         return page
 
-    def _build_ranking_page(self):
-        page, layout, subtitle = self._page_shell(
-            "会话排行", "近三天使用过的会话")
-        self.ranking_sub = subtitle
-        summary_cards = QHBoxLayout()
-        self.rank_total = Card("会话累计用量")
-        self.rank_total.setObjectName("leadCard")
-        self.rank_peak = Card("单会话最高用量")
-        self.rank_median = Card("单会话中位数")
-        for card in (self.rank_total, self.rank_peak, self.rank_median):
-            summary_cards.addWidget(card, 1)
-        layout.addLayout(summary_cards)
-        panel = QFrame()
-        panel.setObjectName("card")
-        body = QVBoxLayout(panel)
-        body.setContentsMargins(16, 10, 16, 12)
-        tools = QHBoxLayout()
-        self.rank_count = QLabel("会话列表")
-        self.rank_count.setObjectName("sectionTitle")
-        tools.addWidget(self.rank_count)
-        tools.addStretch()
-        self.rank_sort = self._sort_selector()
-        tools.addWidget(self.rank_sort)
-        self.rank_search = QLineEdit()
-        self.rank_search.setPlaceholderText("搜索会话、模型或目录")
-        self.rank_search.setAccessibleName("搜索会话、模型或目录")
-        self.rank_search.setFixedWidth(252)
-        self.rank_search.setClearButtonEnabled(True)
-        self.rank_search.textChanged.connect(self._filter_ranking)
-        tools.addWidget(self.rank_search)
-        body.addLayout(tools)
-        self.ranking = QTableWidget(0, 5)
-        self.ranking.setObjectName("rankTable")
-        self.ranking.setHorizontalHeaderLabels(["排名", "会话 / 最近使用", "模型", "上下文占用", "累计 Token"])
-        self.ranking.setShowGrid(False)
-        self.ranking.setWordWrap(False)
-        self.ranking.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.ranking.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.ranking.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.ranking.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.ranking.verticalHeader().hide()
-        self.ranking.verticalHeader().setDefaultSectionSize(58)
-        header = self.ranking.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col, width in [(0, 56), (2, 180), (3, 104), (4, 150)]:
-            self.ranking.setColumnWidth(col, width)
-        for col, align in enumerate([Qt.AlignCenter, Qt.AlignLeft, Qt.AlignLeft, Qt.AlignRight, Qt.AlignRight]):
-            self.ranking.horizontalHeaderItem(col).setTextAlignment(align | Qt.AlignVCenter)
-        for col in (1, 4):
-            self.ranking.setItemDelegateForColumn(col, RankingDetail(self.ranking))
-        self.ranking.cellClicked.connect(self._visit_ranked_session)
-        self.ranking.cellActivated.connect(self._visit_ranked_session)
-        body.addWidget(self.ranking)
-        self.rank_empty = QLabel("正在读取会话…")
-        self.rank_empty.setAlignment(Qt.AlignCenter)
-        self.rank_empty.setObjectName("placeholder")
-        body.addWidget(self.rank_empty, 1)
-        self.ranking.hide()
-        layout.addWidget(panel, 1)
-        return page
-
     def _build_skills_page(self):
         page, layout, subtitle = self._page_shell("技能库", "本机 Codex skills 一览")
         self.skills_sub = subtitle
@@ -1115,6 +1276,26 @@ class MainWindow(QMainWindow):
         self.skill_host = host
         self._fill_skills()
         return page
+
+    def _build_boss_page(self):
+        if BossDeliveryPage is None:
+            page, layout, _ = self._page_shell(
+                "BOSS 投递", "Qt WebEngine 未加载，网页投递组件不可用")
+            detail = QLabel(
+                "请安装与 PyQt5 匹配的 PyQtWebEngine：\n"
+                "python -m pip install \"PyQtWebEngine>=5.15,<6\"\n\n"
+                f"错误信息：{BOSS_IMPORT_ERROR or '未知错误'}"
+            )
+            detail.setObjectName("placeholder")
+            detail.setWordWrap(True)
+            detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            layout.addWidget(detail)
+            layout.addStretch(1)
+            return page
+        self.boss_page = BossDeliveryPage()
+        self.boss_page.agentReady.connect(self._on_boss_agent_ready)
+        self.boss_page.deliveryFinished.connect(self._on_boss_delivery_finished)
+        return self.boss_page
 
     def _build_github_page(self):
         page, layout, _ = self._page_shell(
@@ -1155,7 +1336,9 @@ class MainWindow(QMainWindow):
             #leadCard { background: #15534d; border: 1px solid #15534d; border-radius: 11px; }
             #cardTitle { color: #42615d; font-size: 13px; font-weight: 600; }
             #cardValue { color: #183a39; font-size: 25px; font-weight: 700; }
+            #cardValue[narrow="true"] { font-size: 18px; }
             #cardSub, #skillPath, #placeholder, #status { color: #566d70; font-size: 12px; }
+            #rankSummary { color: #566d70; font-size: 12px; }
             #leadCard QLabel { background: transparent; }
             #leadCard #cardValue { color: white; }
             #leadCard #cardTitle, #leadCard #cardSub { color: #d0efe6; }
@@ -1163,6 +1346,12 @@ class MainWindow(QMainWindow):
                                    padding: 6px 10px; selection-background-color: #c2e8dd; selection-color: #123c36; }
             QComboBox QAbstractItemView { background: white; border: 1px solid #cddbd8;
                                           selection-background-color: #d6eee7; selection-color: #163a36; }
+            QComboBox#sessionPicker { background: #ffffff; padding: 5px 28px 5px 12px;
+                                      border: 1px solid #a9c9be; border-radius: 8px; }
+            QComboBox#sessionPicker:hover, QComboBox#sessionPicker:on,
+            QComboBox#sessionPicker:focus { border-color: #007d73; background: #f3fbf7; }
+            QComboBox#sessionPicker::drop-down { width: 24px; border: none; }
+            QComboBox#sessionPicker::down-arrow { image: none; }
             QTableWidget { background: white; alternate-background-color: #f8faf9; border: 1px solid #d6e2df;
                            border-radius: 8px; font-size: 13px; selection-color: #173d37; selection-background-color: #def1ea; }
             QTableWidget#rankTable { border: 0px; }
@@ -1188,10 +1377,27 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
         self.nav_buttons[self.NAV[index][0]].setChecked(True)
         key = self.NAV[index][0]
-        if key in ("models", "ranking") and time.time() - self._last_scan > 30:
+        if key == "models" and time.time() - self._last_scan > 30:
             self._start_scan()
         if key == "github":
             self._ensure_github()
+        if key == "boss" and self.boss_page is not None:
+            self.boss_page.activate()
+
+    def _on_boss_agent_ready(self, ready: bool) -> None:
+        if self.stack.currentWidget() is self.page_boss:
+            self.status.setText(
+                "BOSS 投递 · 助手已注入（请在职位列表页开始）" if ready
+                else "BOSS 投递 · 等待助手注入"
+            )
+
+    def _on_boss_delivery_finished(self, data) -> None:
+        stats = data.get("stats") if isinstance(data, dict) else None
+        if isinstance(stats, dict):
+            self.status.setText(
+                f"BOSS 投递结束 · 沟通 {stats.get('greeted', 0)} · "
+                f"跳过 {stats.get('skipped', 0)} · 失败 {stats.get('failed', 0)}"
+            )
 
     def _ensure_github(self) -> None:
         if self.gh_widget is not None:
@@ -1222,13 +1428,20 @@ class MainWindow(QMainWindow):
 
     def _change_order(self, order: str) -> None:
         self.session_order = order
-        for box in (self.monitor_sort, self.rank_sort):
-            box.blockSignals(True)
-            box.setCurrentIndex(box.findData(order))
-            box.blockSignals(False)
+        self.monitor_sort.blockSignals(True)
+        self.monitor_sort.setCurrentIndex(self.monitor_sort.findData(order))
+        self.monitor_sort.blockSignals(False)
         self._refresh_sessions()
 
+    def _popup_closed(self) -> None:
+        if self._refresh_after_popup:
+            self._refresh_sessions()
+
     def _refresh_sessions(self) -> None:
+        if self.session_combo.view().isVisible():
+            self._refresh_after_popup = True
+            return
+        self._refresh_after_popup = False
         now = datetime.now().astimezone()
         cutoff = now - timedelta(hours=72)
         recent = [s for s in self.summaries if s["last_active"] and cutoff <= s["last_active"] <= now]
@@ -1248,6 +1461,7 @@ class MainWindow(QMainWindow):
             context = "—" if s["context"] is None else f"{s['context']:.1%}"
             metric = {"context": f" · {context}", "total": f" · {fmt_short(s['total'])} Token"}.get(self.session_order, "")
             box.addItem(f"{stamp}{metric} · {elide(title, 34)}", str(s["path"]))
+            box.setItemData(box.count()-1, (title, f"{stamp}  ·  {s['model'] or '未知模型'}  ·  上下文 {context}  ·  {fmt_short(s['total'])} Token"), Qt.UserRole + 1)
             box.setItemData(box.count()-1, f"{title}\n最近使用 {stamp} · 上下文 {context} · 累计 {fmt_int(s['total'])} Token", Qt.ToolTipRole)
         target = box.findData(str(self.current_path))
         if target < 0 and recent and not self.explicit_watch:
@@ -1258,6 +1472,7 @@ class MainWindow(QMainWindow):
         if target >= 0 and Path(box.currentData()) != self.current_path:
             self._load(Path(box.currentData()))
         elif target < 0 and not self.explicit_watch:
+            self._cancel_read()
             self.session = self.current_path = None
             self.session_title.setText("近三天没有活动会话")
             self.session_sub.clear()
@@ -1276,18 +1491,56 @@ class MainWindow(QMainWindow):
             self._load(Path(path))
 
     def _load(self, path: Path) -> None:
+        self._cancel_read()
         self.current_path = path
-        self.session = SessionData(path)
+        self.session = None
         self.offset = 0
         self.buffer = b""
         self._built_version = -1
         self.chart.reset()
-        self._tail()
-        self._render_monitor()
+        self.table.setRowCount(0)
+        for card in (self.card_total, self.card_ctx, self.card_rate, self.card_turn):
+            card.set("—")
+        self.card_ctx.bar.set_pct(0)
         self.session_combo.blockSignals(True)
         index = self.session_combo.findData(str(path))
         self.session_combo.setCurrentIndex(index)
         self.session_combo.blockSignals(False)
+        for row in range(self.ranking.rowCount()):
+            if self.ranking.item(row, 0).data(Qt.UserRole) == str(path):
+                self.ranking.blockSignals(True)
+                self.ranking.selectRow(row)
+                self.ranking.blockSignals(False)
+                break
+        self.session_title.setText(
+            elide(self.session_combo.currentText() or path.stem, 60) if index >= 0 else path.stem)
+        self.session_sub.setText("正在读取会话…")
+        self.status.setText("正在加载监控明细…")
+        reader = SessionReader(path, self)
+        self._active_reader = reader
+        self._readers.add(reader)
+        reader.finished.connect(self._read_finished)
+        reader.start()
+
+    def _cancel_read(self):
+        if self._active_reader is not None:
+            self._active_reader.requestInterruption()
+            self._active_reader = None
+
+    def _read_finished(self):
+        reader = self.sender()
+        if reader is self._active_reader:
+            self._active_reader = None
+            if reader.error:
+                self.session_title.setText("无法读取会话")
+                self.status.setText(reader.error)
+            else:
+                self.session = reader.data
+                self.offset = reader.offset
+                self.buffer = reader.partial
+                self._render_monitor()
+        self._readers.discard(reader)
+        reader.deleteLater()
 
     def _tail(self) -> None:
         if not self.session or not self.current_path:
@@ -1321,9 +1574,12 @@ class MainWindow(QMainWindow):
         window = session.window or self.windows.get(session.model) or 0
         model = session.model or "未知模型"
         effort = f" · {session.effort}" if session.effort else ""
-        self.session_title.setText(model + effort)
-        self.session_sub.setText(session.cwd or str(self.current_path))
-        self.session_sub.setToolTip(self.session_sub.text())
+        title = session.snippet or Path(self.current_path).stem
+        self.session_title.setText(elide(title, 60))
+        self.session_title.setToolTip(f"{title}\n{self.current_path}")
+        detail = " · ".join(filter(None, [model + effort, session.cwd]))
+        self.session_sub.setText(elide(detail, 96))
+        self.session_sub.setToolTip(detail)
 
         total = session.total
         tin = int(total.get("input_tokens", 0))
@@ -1368,7 +1624,8 @@ class MainWindow(QMainWindow):
         self.table.scrollToBottom()
 
         stamp = session.last_ts.strftime("%H:%M:%S") if session.last_ts else "—"
-        self.status.setText(f"监控采样  {len(session.events)}   ·   最近采样  {stamp}")
+        if self.stack.currentWidget() is not self.page_boss:
+            self.status.setText(f"监控采样  {len(session.events)}   ·   最近采样  {stamp}")
         self.status.setToolTip(str(self.current_path))
 
     # ---- 聚合统计 ---------------------------------------------------------
@@ -1504,12 +1761,13 @@ class MainWindow(QMainWindow):
     def _rebuild_ranking(self, ranked: list) -> None:
         top = max((s["total"] for s in ranked), default=0)
         total = sum(s["total"] for s in ranked)
-        self.rank_total.set(fmt_short(total), f"{fmt_int(total)} Token · {len(ranked)} 个会话")
-        self.rank_peak.set(fmt_short(top) if ranked else "—",
-                           f"占累计用量 {top / total:.1%}" if total else "暂无用量记录")
-        self.rank_median.set(fmt_short(median(s["total"] for s in ranked)) if ranked else "—",
-                             "按单会话 Token 用量计算")
-        self.ranking_sub.setText("近 72 小时内使用过的会话，点击查看监控明细。")
+        if ranked:
+            self.rank_summary.setText(
+                f"{len(ranked)} 个会话 · 累计 {fmt_short(total)} Token · 最高 {fmt_short(top)}")
+        else:
+            self.rank_summary.setText("")
+        selected = self.ranking.selectionModel().selectedRows()
+        selected_path = selected[0].data(Qt.UserRole) if selected else None
         self.ranking.setUpdatesEnabled(False)
         self.ranking.setRowCount(len(ranked))
         for row, summary in enumerate(ranked):
@@ -1518,20 +1776,30 @@ class MainWindow(QMainWindow):
             subtitle = "   ·   ".join(filter(None, [date.strftime("%m-%d %H:%M"), project, f"{summary['requests']} 次请求"]))
             name = summary["snippet"] or project or "未命名会话"
             items = [QTableWidgetItem(v) for v in (
-                str(row + 1), name, summary["model"] or "未知模型",
-                f"{summary['context']:.1%}" if summary['context'] is not None else "—", fmt_int(summary["total"]))]
+                str(row + 1), name,
+                f"{summary['context']:.1%}" if summary["context"] is not None else "—",
+                fmt_int(summary["total"]))]
             items[0].setTextAlignment(Qt.AlignCenter)
             items[0].setForeground(QColor(ACCENT if row < 3 else DIM))
             items[0].setData(Qt.UserRole, str(summary["path"]))
             items[1].setData(Qt.UserRole, subtitle)
-            items[1].setToolTip(name + "\n" + (summary["cwd"] or ""))
-            items[2].setToolTip(items[2].text())
-            items[3].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            items[3].setToolTip(f"最近输入 {fmt_int(summary['context_used'])} / 窗口 {fmt_int(summary['window'] or self.windows.get(summary['model']))} Token")
-            items[4].setData(Qt.UserRole, summary["total"] / top if top else 0)
+            items[1].setToolTip(
+                f"{name}\n{summary['cwd'] or ''}\n{summary['model'] or '未知模型'}")
+            items[2].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            items[2].setToolTip(
+                f"最近输入 {fmt_int(summary['context_used'])} / "
+                f"窗口 {fmt_int(summary['window'] or self.windows.get(summary['model']))} Token")
+            items[3].setData(Qt.UserRole, summary["total"] / top if top else 0)
             for column, item in enumerate(items):
                 self.ranking.setItem(row, column, item)
         self._filter_ranking(self.rank_search.text())
+        if selected_path:
+            index = next((r for r, s in enumerate(ranked) if str(s["path"]) == selected_path), -1)
+            if index >= 0 and not self.ranking.isRowHidden(index):
+                if self.ranking.currentRow() != index:
+                    self.ranking.setCurrentCell(index, 0)
+            else:
+                self.ranking.setCurrentCell(-1, -1)
         self.ranking.setUpdatesEnabled(True)
 
     def _filter_ranking(self, text: str) -> None:
@@ -1539,9 +1807,8 @@ class MainWindow(QMainWindow):
         count = self.ranking.rowCount()
         matches = 0
         for row in range(count):
-            name = self.ranking.item(row, 1)
-            model = self.ranking.item(row, 2).text()
-            visible = needle in (name.toolTip() + " " + model).casefold()
+            haystack = self.ranking.item(row, 1).toolTip().casefold()
+            visible = needle in haystack
             self.ranking.setRowHidden(row, not visible)
             matches += int(visible)
         self.rank_count.setText(f"会话列表   {matches} / {count}" if needle else f"会话列表   {count}")
@@ -1550,8 +1817,10 @@ class MainWindow(QMainWindow):
         self.rank_empty.setText("没有匹配的会话，试试模型名或工作目录。" if count else "近三天没有活动会话")
 
     def _visit_ranked_session(self, row: int, column: int) -> None:
-        if self.stack.currentWidget() is self.page_ranking:
-            self._open_session(Path(self.ranking.item(row, 0).data(Qt.UserRole)))
+        if 0 <= row < self.ranking.rowCount() and not self.ranking.isRowHidden(row):
+            path = Path(self.ranking.item(row, 0).data(Qt.UserRole))
+            if path != self.current_path:
+                self._open_session(path)
 
     def _fill_skills(self) -> None:
         while self.skills_grid.count():
@@ -1567,11 +1836,45 @@ class MainWindow(QMainWindow):
 
     def _open_session(self, path: Path) -> None:
         self.explicit_watch = None
-        self.nav_buttons["monitor"].setChecked(True)
-        self.switch_page(0)
+        if self.stack.currentIndex() != 0:
+            self.nav_buttons["monitor"].setChecked(True)
+            self.switch_page(0)
         self._load(Path(path))
 
     # ---- 定时刷新 ---------------------------------------------------------
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._arrange_cards()
+
+    def _arrange_cards(self):
+        grid = getattr(self, "cards_grid", None)
+        splitter = getattr(self, "splitter", None)
+        if grid is None or splitter is None:
+            return
+        wide = self.width() >= 1180
+        if getattr(self, "_wide_layout", None) == wide:
+            return
+        self._wide_layout = wide
+        for index, card in enumerate(self.cards):
+            row, column = 0, index
+            position = grid.getItemPosition(grid.indexOf(card))
+            if position[0] != row or position[1] != column:
+                grid.addWidget(card, row, column)
+            card.setFixedHeight(120 if wide else 96)
+            margins = (18, 15, 18, 15) if wide else (14, 10, 14, 10)
+            card.layout().setContentsMargins(*margins)
+            card.value.setProperty("narrow", not wide)
+            card.value.style().unpolish(card.value)
+            card.value.style().polish(card.value)
+        splitter.setSizes([430, 1010] if wide else [356, 620])
+        self.ranking.setColumnHidden(0, not wide)
+        self.ranking.setColumnHidden(2, not wide)
+        self.ranking.setColumnWidth(3, 126 if wide else 112)
+        self.chart.setMinimumHeight(180 if wide else 150)
+        self.table.setMinimumHeight(170 if wide else 140)
+        self._built_version = -1
+        self._render_monitor()
 
     def _on_tick(self) -> None:
         self._tick += 1
@@ -1582,6 +1885,12 @@ class MainWindow(QMainWindow):
             self._start_scan()
 
     def closeEvent(self, event):
+        if self.boss_page is not None:
+            self.boss_page.shutdown()
+        self._cancel_read()
+        for reader in self._readers:
+            reader.requestInterruption()
+            reader.wait()
         if self._scan_thread and self._scan_thread.isRunning():
             self._scan_thread.requestInterruption()
             self._scan_thread.wait()
@@ -1598,7 +1907,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Codex 控制台")
     parser.add_argument("--session", type=Path, default=None)
     parser.add_argument("--page", default="monitor",
-                        choices=["monitor", "models", "ranking", "skills", "github"])
+                        choices=["monitor", "models", "skills", "boss", "github"])
     parser.add_argument("--shot", type=Path, default=None, help="渲染截图后退出")
     parser.add_argument("--delay", type=int, default=1400, help="截图前的等待毫秒数")
     args = parser.parse_args()
@@ -1607,6 +1916,8 @@ def main() -> int:
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
+    app.setApplicationName("Codex Console")
+    app.setOrganizationName("C29999")
     app.setStyle("Fusion")
     window = MainWindow(watch=args.session)
     window.show()

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>正文为空测试页</title>
+  <style>
+    body { font-family: "Microsoft YaHei UI", sans-serif; margin: 20px; }
+    .job-card-box { list-style: none; width: 420px; border: 1px solid #dce4f0; border-radius: 8px; padding: 12px; }
+    #detail { margin-top: 20px; border: 1px solid #dce4f0; border-radius: 8px; padding: 14px; min-height: 120px; }
+    .op-btn-chat { display: inline-block; background: #3974ed; color: #fff; padding: 6px 12px; border-radius: 6px; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <ul class="job-list-box">
+    <li class="job-card-box" data-jobid="7001">
+      <a href="/job_detail/7001.html"><span class="job-name">嵌入式软件工程师</span></a>
+      <span class="job-salary">5-7K</span>
+      <div class="job-card-footer"><a class="op-btn-chat" href="javascript:void(0)">立即沟通</a></div>
+    </li>
+  </ul>
+  <div id="detail" class="job-detail-box" data-jobid="7001">
+    <div class="position-name">嵌入式软件工程师</div>
+    <div class="job-sec-text"></div>
+  </div>
+  <script>
+    window.__clicks = 0;
+    document.querySelector(".op-btn-chat").addEventListener("click", function (event) {
+      event.preventDefault();
+      window.__clicks += 1;
+      this.textContent = "继续沟通";
+    });
+    document.querySelector(".job-card-box").addEventListener("click", function () {
+      document.getElementById("detail").dataset.jobid = "7001";
+    });
+  </script>
+</body>
+</html>

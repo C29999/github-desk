@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>BOSS 投递助手测试页</title>
+  <style>
+    body { margin: 0; font-family: "Microsoft YaHei UI", sans-serif; background: #f4f6fa; color: #24344d; }
+    .layout { display: flex; gap: 16px; padding: 18px; }
+    .job-list-box { width: 46%; display: flex; flex-direction: column; gap: 10px; }
+    .job-card-box { list-style: none; background: #fff; border: 1px solid #dce4f0; border-radius: 10px; padding: 14px; cursor: pointer; }
+    .job-card-box:hover { border-color: #8bb0ee; }
+    .job-name { font-weight: 700; font-size: 15px; }
+    .job-salary { color: #e05b3b; font-weight: 700; margin-left: 10px; }
+    .company-name { color: #6d7f99; font-size: 12px; margin-top: 6px; }
+    .job-card-footer { margin-top: 10px; }
+    .op-btn-chat { display: inline-block; background: #3974ed; color: #fff; padding: 6px 12px; border-radius: 6px; text-decoration: none; font-size: 12px; }
+    .op-btn-chat.done { background: #eef2f8; color: #6d7f99; }
+    #detail { width: 54%; background: #fff; border: 1px solid #dce4f0; border-radius: 10px; padding: 18px; min-height: 380px; }
+    .position-name { font-size: 22px; font-weight: 700; color: #1e4f96; margin-bottom: 10px; }
+    .job-sec-text { line-height: 1.8; color: #40536f; white-space: pre-wrap; }
+    .hint { color: #8494ab; font-size: 11px; padding: 0 18px 12px; }
+  </style>
+</head>
+<body>
+  <div class="hint">这是离线测试页：点击岗位会更新右侧详情；点击“立即沟通”只记录次数，不会联系真实招聘者。</div>
+  <div class="layout">
+    <ul class="job-list-box" id="jobs">
+      <li class="job-card-box" data-jobid="1001">
+        <a href="/job_detail/1001.html"><span class="job-name">嵌入式软件工程师</span></a>
+        <span class="job-salary">4-8K</span>
+        <div class="company-name">示例科技 A</div>
+        <div class="job-card-footer"><a class="op-btn-chat" href="javascript:void(0)">立即沟通</a></div>
+      </li>
+      <li class="job-card-box" data-jobid="1002">
+        <a href="/job_detail/1002.html"><span class="job-name">嵌入式实习生</span></a>
+        <span class="job-salary">150-250 元/天</span>
+        <div class="company-name">示例科技 B</div>
+        <div class="job-card-footer"><a class="op-btn-chat" href="javascript:void(0)">立即沟通</a></div>
+      </li>
+      <li class="job-card-box" data-jobid="2001">
+        <a href="/job_detail/2001.html"><span class="job-name">嵌入式开发工程师</span></a>
+        <span class="job-salary">3-6K</span>
+        <div class="company-name">同名公司 C</div>
+        <div class="job-card-footer"><a class="op-btn-chat" href="javascript:void(0)">立即沟通</a></div>
+      </li>
+      <li class="job-card-box" data-jobid="2002">
+        <a href="/job_detail/2002.html"><span class="job-name">嵌入式开发工程师</span></a>
+        <span class="job-salary">6-9K</span>
+        <div class="company-name">同名公司 C</div>
+        <div class="job-card-footer"><a class="op-btn-chat" href="javascript:void(0)">立即沟通</a></div>
+      </li>
+      <li class="job-card-box" data-jobid="3001">
+        <a href="/job_detail/3001.html"><span class="job-name">嵌入式开发</span></a>
+        <span class="job-salary">薪资面议</span>
+        <div class="company-name">示例科技 D</div>
+        <div class="job-card-footer"><a class="op-btn-chat" href="javascript:void(0)">立即沟通</a></div>
+      </li>
+      <li class="job-card-box" data-jobid="4001">
+        <a href="/job_detail/4001.html"><span class="job-name">Java 后端工程师</span></a>
+        <span class="job-salary">8-12K</span>
+        <div class="company-name">示例科技 E</div>
+        <div class="job-card-footer"><a class="op-btn-chat" href="javascript:void(0)">立即沟通</a></div>
+      </li>
+      <li class="job-card-box" data-jobid="5001">
+        <a href="/job_detail/5001.html"><span class="job-name">嵌入式硬件工程师</span></a>
+        <span class="job-salary">7-10K</span>
+        <div class="company-name">示例科技 F</div>
+        <div class="job-card-footer"><a class="op-btn-chat done" href="javascript:void(0)">继续沟通</a></div>
+      </li>
+    </ul>
+    <div id="detail" class="job-detail-box" data-jobid="1001">
+      <div class="position-name">嵌入式软件工程师</div>
+      <div class="job-sec-text">岗位职责：负责嵌入式 Linux 系统移植、STM32 固件和板级驱动开发。任职要求：硕士，3 年经验。</div>
+    </div>
+  </div>
+  <script>
+    window.__clicks = 0;
+    window.__clickedJobs = [];
+    const details = {
+      "1001": "岗位职责：负责嵌入式 Linux 系统移植、STM32 固件和板级驱动开发。任职要求：硕士，3 年经验。",
+      "1002": "岗位职责：协助嵌入式软件开发，STM32 调试。实习岗位，按天计薪。",
+      "2001": "岗位职责：负责嵌入式产品开发，STM32 固件维护。",
+      "2002": "岗位职责：负责嵌入式 Linux 驱动与板级支持包开发。",
+      "3001": "岗位职责：负责嵌入式软件开发，具体薪资面议。",
+      "4001": "岗位职责：Java 后端接口开发与维护。",
+      "5001": "岗位职责：嵌入式硬件与固件开发。"
+    };
+    const titles = {
+      "1001": "嵌入式软件工程师",
+      "1002": "嵌入式实习生",
+      "2001": "嵌入式开发工程师",
+      "2002": "嵌入式开发工程师",
+      "3001": "嵌入式开发",
+      "4001": "Java 后端工程师",
+      "5001": "嵌入式硬件工程师"
+    };
+    function showDetail(jobId) {
+      const detail = document.getElementById("detail");
+      detail.dataset.jobid = jobId;
+      detail.querySelector(".position-name").textContent = titles[jobId] || "未知职位";
+      detail.querySelector(".job-sec-text").textContent = details[jobId] || "";
+    }
+    document.querySelectorAll(".job-card-box").forEach((card) => {
+      card.addEventListener("click", () => {
+        const jobId = card.dataset.jobid;
+        window.setTimeout(() => showDetail(jobId), 80);
+      });
+    });
+    document.querySelectorAll(".op-btn-chat").forEach((button) => {
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const card = button.closest(".job-card-box");
+        const jobId = card ? card.dataset.jobid : "";
+        if (button.textContent.trim() === "继续沟通") return;
+        window.__clicks += 1;
+        window.__clickedJobs.push(jobId);
+        button.textContent = "继续沟通";
+        button.classList.add("done");
+      });
+    });
+  </script>
+</body>
+</html>
