@@ -131,7 +131,7 @@ class StudyChat(QWidget):
         footer = line()
         self.copy = button(footer, "复制回复", self.copy_reply)
         footer.addStretch(1)
-        self.stop = button(footer, "停止", self.stopRequested.emit)
+        self.stop = button(footer, "停止", lambda: self.stopRequested.emit())
         self.send = button(footer, "发送", self.request, True)
         shortcut = QShortcut(QKeySequence("Ctrl+Return"), self.editor)
         shortcut.setContext(Qt.WidgetShortcut)
