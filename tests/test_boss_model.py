@@ -91,9 +91,9 @@ class ModelClientTests(unittest.TestCase):
 
         self.client.judge(
             {
-                "title": "嵌入式软件工程师",
+                "title": "电子硬件工程师",
                 "salary": "4-8K",
-                "description": "负责 STM32 固件开发",
+                "description": "智能设备原理图设计",
             },
             7,
             "req-1",
@@ -108,7 +108,20 @@ class ModelClientTests(unittest.TestCase):
         request = _Handler.seen[-1]
         self.assertEqual(request["auth"], "Bearer local-test-key")
         self.assertIn("职位卡片薪资：4-8K", request["body"])
-        self.assertIn("嵌入式软件工程师", request["body"])
+        self.assertIn("电子硬件工程师", request["body"])
+
+    def test_explicit_matches_and_low_salaries_never_require_model(self):
+        for key in ("local-test-key", ""):
+            self.settings.set("api_key", key)
+            for salary, expected in [("8-13K", True), ("3-6K", False), ("面议", False)]:
+                got = []
+                self.client.judge(
+                    {"title": "PCB嵌入式开发工程师", "salary": salary},
+                    3, "req-local", lambda _, __, verdict: got.append(verdict),
+                )
+                self.assertEqual(got[0]["match"], expected)
+                self.assertEqual(got[0]["source"], "rules")
+        self.assertFalse(_Handler.seen)
 
     def test_abort_does_not_invoke_callback(self):
         _Handler.delay = 1.2
@@ -120,9 +133,9 @@ class ModelClientTests(unittest.TestCase):
 
         self.client.judge(
             {
-                "title": "嵌入式软件工程师",
+                "title": "电子硬件工程师",
                 "salary": "4-8K",
-                "description": "STM32 固件",
+                "description": "智能设备原理图设计",
             },
             8,
             "req-2",

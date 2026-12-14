@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Codex 控制台。
+"""春之雪工具库。
 
-五个页面：
+六个页面：
   会话监控  —— 当前会话的 token 消耗、输出速率、上下文占用（含会话排行）
   模型统计  —— 按模型聚合全部历史会话的 token 用量
   技能库    —— 本地 skills 一览
   BOSS 投递 —— 内嵌 BOSS 直聘，按嵌入式方向和薪资筛选后发起沟通
   GitHub    —— 内嵌仓库管理与提交分支图（复用 github_manager）
+  学习通    —— 内嵌超星学习通，扫码登录后浏览课程、作业与考试
 """
 
 from __future__ import annotations
@@ -32,12 +33,14 @@ from PyQt5.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QUrl,
     QVariantAnimation,
     pyqtProperty,
     pyqtSignal,
 )
 from PyQt5.QtGui import (
     QColor,
+    QDesktopServices,
     QFont,
     QKeySequence,
     QLinearGradient,
@@ -80,6 +83,13 @@ try:
 except Exception as exc:  # PyQtWebEngine 缺失时保留其他页面可用
     BossDeliveryPage = None
     BOSS_IMPORT_ERROR = str(exc)
+
+try:
+    from chaoxing_page import ChaoxingPage
+    CHAOXING_IMPORT_ERROR = ""
+except Exception as exc:  # PyQtWebEngine 缺失时保留其他页面可用
+    ChaoxingPage = None
+    CHAOXING_IMPORT_ERROR = str(exc)
 
 APP_DIR = Path(__file__).resolve().parent
 GITHUB_DIR = APP_DIR / "github"
@@ -469,6 +479,23 @@ def scan_all(paths, cache: dict, progress=None, cancelled=None) -> list:
     if progress:
         progress(total, total)
     return results
+
+
+def session_thread_id(path: Path) -> str:
+    """取 session_meta 里的 Codex thread id，用于 codex://threads/<id> 深链。"""
+    try:
+        with Path(path).open("rb") as fh:
+            for raw in fh:
+                try:
+                    obj = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if obj.get("type") == "session_meta":
+                    payload = obj.get("payload") or {}
+                    return str(payload.get("session_id") or payload.get("id") or "")
+    except OSError:
+        return ""
+    return ""
 
 
 class UsageScanner(QThread):
@@ -922,11 +949,12 @@ class MainWindow(QMainWindow):
         ("skills", "技能库"),
         ("boss", "BOSS 投递"),
         ("github", "GitHub 仓库"),
+        ("chaoxing", "学习通"),
     ]
 
     def __init__(self, watch: Path | None = None):
         super().__init__()
-        self.setWindowTitle("Codex 控制台 · Token 监控、GitHub 与 BOSS 投递")
+        self.setWindowTitle("春之雪工具库")
         self.setMinimumSize(1024, 660)
         area = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1500, area.width() - 32), min(900, area.height() - 52))
@@ -946,10 +974,12 @@ class MainWindow(QMainWindow):
         self._built_version = -1
         self._tick = 0
         self.session_order = "last_active"
+        self.rank_desc = True
         self.explicit_watch = watch.resolve() if watch and watch.is_file() else None
         self.gh_window = None
         self.gh_widget = None
         self.boss_page = None
+        self.chaoxing_page = None
 
         self._build_ui()
         self._apply_style()
@@ -966,25 +996,29 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget()
         central.setObjectName("root")
-        root = QVBoxLayout(central)
+        root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        top = QFrame()
-        top.setObjectName("topbar")
-        bar = QHBoxLayout(top)
-        bar.setContentsMargins(26, 13, 26, 13)
-        bar.setSpacing(6)
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(208)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(14, 18, 14, 14)
+        side.setSpacing(6)
+
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(8)
         mark = QLabel("›_")
         mark.setObjectName("brandMark")
         mark.setAlignment(Qt.AlignCenter)
         mark.setFixedSize(34, 34)
-        bar.addWidget(mark)
-        bar.addSpacing(3)
-        brand = QLabel("Codex 控制台")
+        brand_row.addWidget(mark)
+        brand = QLabel("春之雪工具库")
         brand.setObjectName("brand")
-        bar.addWidget(brand)
-        bar.addSpacing(26)
+        brand_row.addWidget(brand, 1)
+        side.addLayout(brand_row)
+        side.addSpacing(18)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
@@ -994,26 +1028,35 @@ class MainWindow(QMainWindow):
             button.setObjectName("nav")
             button.setCheckable(True)
             button.setCursor(Qt.PointingHandCursor)
+            button.setMinimumHeight(38)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             self.nav_group.addButton(button, index)
             self.nav_buttons[key] = button
-            bar.addWidget(button)
-        bar.addStretch(1)
+            side.addWidget(button)
+        side.addStretch(1)
 
         self.live = QLabel("●  实时刷新")
         self.live.setObjectName("live")
-        bar.addWidget(self.live)
-        root.addWidget(top)
+        side.addWidget(self.live, 0, Qt.AlignLeft)
+        root.addWidget(sidebar)
+
+        main = QWidget()
+        main.setObjectName("main")
+        column = QVBoxLayout(main)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
 
         self.stack = QStackedWidget()
-        root.addWidget(self.stack, 1)
+        column.addWidget(self.stack, 1)
 
         self.page_monitor = self._build_monitor_page()
         self.page_models = self._build_models_page()
         self.page_skills = self._build_skills_page()
         self.page_boss = self._build_boss_page()
         self.page_github = self._build_github_page()
+        self.page_chaoxing = self._build_chaoxing_page()
         for page in (self.page_monitor, self.page_models, self.page_skills,
-                     self.page_boss, self.page_github):
+                     self.page_boss, self.page_github, self.page_chaoxing):
             self.stack.addWidget(page)
 
         bottom = QFrame()
@@ -1026,7 +1069,8 @@ class MainWindow(QMainWindow):
         hint = QLabel("本机工作区")
         hint.setObjectName("status")
         status.addWidget(hint)
-        root.addWidget(bottom)
+        column.addWidget(bottom)
+        root.addWidget(main, 1)
 
         self.setCentralWidget(central)
         self.nav_group.buttonClicked[int].connect(self.switch_page)
@@ -1157,10 +1201,16 @@ class MainWindow(QMainWindow):
             self.ranking.setColumnWidth(col, width)
         for col, align in enumerate([Qt.AlignCenter, Qt.AlignLeft, Qt.AlignRight, Qt.AlignRight]):
             self.ranking.horizontalHeaderItem(col).setTextAlignment(align | Qt.AlignVCenter)
+        for col in (1, 2, 3):
+            self.ranking.horizontalHeaderItem(col).setToolTip("双击表头切换升序 / 降序")
         for col in (1, 3):
             self.ranking.setItemDelegateForColumn(col, RankingDetail(self.ranking))
+        rank_header.setSortIndicatorShown(True)
+        rank_header.setSortIndicator(1, Qt.DescendingOrder)
+        rank_header.sectionDoubleClicked.connect(self._sort_by_header)
         self.ranking.cellClicked.connect(self._visit_ranked_session)
-        self.ranking.cellDoubleClicked.connect(self._visit_ranked_session)
+        self.ranking.cellDoubleClicked.connect(self._open_codex_thread_for_row)
+        self.ranking.setToolTip("单击查看 Token 统计；双击打开对应的 Codex 对话")
         for key in (Qt.Key_Return, Qt.Key_Enter):
             shortcut = QShortcut(QKeySequence(key), self.ranking, context=Qt.WidgetShortcut)
             shortcut.activated.connect(
@@ -1307,14 +1357,34 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.gh_placeholder, 1)
         return page
 
+    def _build_chaoxing_page(self):
+        page, layout, _ = self._page_shell(
+            "学习通", "扫码登录后打开作业或考试，学习助手会自动读取当前页。")
+        if ChaoxingPage is None:
+            detail = QLabel(
+                "学习通网页组件不可用，请安装与 PyQt5 匹配的 PyQtWebEngine：\n"
+                "python -m pip install \"PyQtWebEngine>=5.15,<6\"\n\n"
+                f"错误信息：{CHAOXING_IMPORT_ERROR or '未知错误'}"
+            )
+            detail.setObjectName("placeholder")
+            detail.setWordWrap(True)
+            detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            layout.addWidget(detail)
+            layout.addStretch(1)
+            return page
+        self.chaoxing_page = ChaoxingPage(boss=self.boss_page)
+        self.chaoxing_page.statusChanged.connect(self._on_chaoxing_status)
+        layout.addWidget(self.chaoxing_page, 1)
+        return page
+
     # ---- 样式 ------------------------------------------------------------
 
     def _apply_style(self) -> None:
         self.setStyleSheet("""
             QWidget { font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-size: 14px; color: #213b42; }
             #root { background: #f2f6f5; }
-            #topbar, #statusbar { background: white; }
-            #topbar { border-bottom: 1px solid #d5e2df; }
+            #sidebar, #statusbar { background: white; }
+            #sidebar { border-right: 1px solid #d5e2df; }
             #statusbar { border-top: 1px solid #d5e2df; }
             #brandMark { background: #0e504c; color: #bbf3d9; border-radius: 8px;
                          font: bold 21px 'Consolas'; }
@@ -1324,7 +1394,7 @@ class MainWindow(QMainWindow):
             QPushButton:hover { background: #edf6f3; border-color: #8cb9ad; }
             QPushButton:focus, QComboBox:focus, QLineEdit:focus { border-color: #007d73; }
             QPushButton#nav { background: transparent; color: #46615e; border: 1px solid transparent;
-                              border-radius: 7px; padding: 7px 14px; }
+                              border-radius: 8px; padding: 9px 14px; text-align: left; }
             QPushButton#nav:hover, QPushButton#range:hover { background: #e8f3ef; }
             QPushButton#nav:checked, QPushButton#range:checked {
                 background: #154f48; color: white; border-color: #154f48; font-weight: 600; }
@@ -1383,6 +1453,12 @@ class MainWindow(QMainWindow):
             self._ensure_github()
         if key == "boss" and self.boss_page is not None:
             self.boss_page.activate()
+        if key == "chaoxing" and self.chaoxing_page is not None:
+            self.chaoxing_page.activate()
+
+    def _on_chaoxing_status(self, text: str) -> None:
+        if self.stack.currentWidget() is self.page_chaoxing:
+            self.status.setText(text)
 
     def _on_boss_agent_ready(self, ready: bool) -> None:
         if self.stack.currentWidget() is self.page_boss:
@@ -1427,11 +1503,38 @@ class MainWindow(QMainWindow):
         return box
 
     def _change_order(self, order: str) -> None:
+        if not order:
+            return
         self.session_order = order
+        self.rank_desc = True
         self.monitor_sort.blockSignals(True)
         self.monitor_sort.setCurrentIndex(self.monitor_sort.findData(order))
         self.monitor_sort.blockSignals(False)
+        self._sync_sort_indicator()
         self._refresh_sessions()
+
+    def _sort_by_header(self, section: int) -> None:
+        order = {1: "last_active", 2: "context", 3: "total"}.get(section)
+        if not order:
+            return
+        if self.session_order == order:
+            self.rank_desc = not self.rank_desc
+        else:
+            self.session_order = order
+            self.rank_desc = True
+        self.monitor_sort.blockSignals(True)
+        self.monitor_sort.setCurrentIndex(self.monitor_sort.findData(order))
+        self.monitor_sort.blockSignals(False)
+        self._sync_sort_indicator()
+        self._refresh_sessions()
+
+    def _sync_sort_indicator(self) -> None:
+        section = {"last_active": 1, "context": 2, "total": 3}.get(self.session_order, 1)
+        header = self.ranking.horizontalHeader()
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(
+            section, Qt.DescendingOrder if self.rank_desc else Qt.AscendingOrder
+        )
 
     def _popup_closed(self) -> None:
         if self._refresh_after_popup:
@@ -1451,7 +1554,7 @@ class MainWindow(QMainWindow):
         def sort_key(summary):
             value = summary[self.session_order]
             return (value is not None, value, summary["last_active"], str(summary["path"]))
-        recent.sort(key=sort_key, reverse=True)
+        recent.sort(key=sort_key, reverse=self.rank_desc)
         box = self.session_combo
         box.blockSignals(True)
         box.clear()
@@ -1624,7 +1727,7 @@ class MainWindow(QMainWindow):
         self.table.scrollToBottom()
 
         stamp = session.last_ts.strftime("%H:%M:%S") if session.last_ts else "—"
-        if self.stack.currentWidget() is not self.page_boss:
+        if self.stack.currentWidget() not in (self.page_boss, self.page_chaoxing):
             self.status.setText(f"监控采样  {len(session.events)}   ·   最近采样  {stamp}")
         self.status.setToolTip(str(self.current_path))
 
@@ -1822,6 +1925,28 @@ class MainWindow(QMainWindow):
             if path != self.current_path:
                 self._open_session(path)
 
+    def _open_codex_thread_for_row(self, row: int, column: int = 0) -> None:
+        if not (0 <= row < self.ranking.rowCount()) or self.ranking.isRowHidden(row):
+            return
+        item = self.ranking.item(row, 0)
+        if item is not None:
+            self._open_codex_thread(Path(item.data(Qt.UserRole)))
+
+    def _open_codex_thread(self, path: Path) -> None:
+        thread_id = session_thread_id(path)
+        if not thread_id:
+            self.status.setText("该会话没有 Codex thread id，已改为加载统计")
+            self._open_session(path)
+            return
+        url = QUrl(f"codex://threads/{thread_id}")
+        if not QDesktopServices.openUrl(url):
+            try:
+                os.startfile(url.toString())
+            except (OSError, AttributeError):
+                self.status.setText("无法调用 Codex 深链；请确认 Codex 桌面端已安装")
+                return
+        self.status.setText("已在 Codex 中打开会话：" + elide(path.stem, 48))
+
     def _fill_skills(self) -> None:
         while self.skills_grid.count():
             child = self.skills_grid.takeAt(0)
@@ -1887,6 +2012,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self.boss_page is not None:
             self.boss_page.shutdown()
+        if self.chaoxing_page is not None:
+            self.chaoxing_page.shutdown()
         self._cancel_read()
         for reader in self._readers:
             reader.requestInterruption()
@@ -1904,10 +2031,10 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Codex 控制台")
+    parser = argparse.ArgumentParser(description="春之雪工具库")
     parser.add_argument("--session", type=Path, default=None)
     parser.add_argument("--page", default="monitor",
-                        choices=["monitor", "models", "skills", "boss", "github"])
+                        choices=["monitor", "models", "skills", "boss", "github", "chaoxing"])
     parser.add_argument("--shot", type=Path, default=None, help="渲染截图后退出")
     parser.add_argument("--delay", type=int, default=1400, help="截图前的等待毫秒数")
     args = parser.parse_args()

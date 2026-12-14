@@ -49,6 +49,7 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -70,6 +71,7 @@ from boss_rules import (
     build_prompt,
     judge_locally,
     load_prompt,
+    needs_direction_review,
     parse_verdict,
     salary_to_dict,
 )
@@ -77,7 +79,7 @@ from boss_rules import (
 
 PROJECT_DIR = Path(__file__).resolve().parent
 AGENT_FILE = PROJECT_DIR / "assets" / "boss_agent.js"
-DEFAULT_URL = "https://www.zhipin.com/web/geek/jobs?query=%E5%B5%8C%E5%85%A5%E5%BC%8F"
+DEFAULT_URL = "https://www.zhipin.com/web/geek/jobs?city=100010000&query=%E5%B5%8C%E5%85%A5%E5%BC%8F"
 CHAT_URL = "https://www.zhipin.com/web/geek/chat"
 
 BOSS_STYLE = """
@@ -165,6 +167,11 @@ class BossSettings:
 
     @property
     def api_key(self):
+        try:
+            if not isinstance(self.backend, dict):
+                self.backend.sync()
+        except Exception:
+            pass
         return str(self.get("api_key", "") or "").strip()
 
     @property
@@ -228,28 +235,20 @@ class ModelClient(QObject):
         description = str(payload.get("description") or "")
 
         local = judge_locally(title, salary_text, description)
-        if not local["match"]:
-            callback(
-                run_id,
-                request_id,
-                {
-                    "match": False,
-                    "reason": local["reason"],
-                    "source": "rules",
-                    "salary": salary_to_dict(local["salary"]),
-                },
-            )
-            return
-
-        api_key = self.settings.api_key
+        review = (
+            local["salary"].ok
+            and not local["match"]
+            and needs_direction_review(title, description)
+        )
+        api_key = self.settings.api_key if review else ""
         if not api_key:
             callback(
                 run_id,
                 request_id,
                 {
-                    "match": False,
-                    "reason": "未配置 API Key",
-                    "source": "config",
+                    "match": local["match"],
+                    "reason": local["reason"],
+                    "source": "rules",
                     "salary": salary_to_dict(local["salary"]),
                 },
             )
@@ -454,6 +453,8 @@ class BossDeliveryPage(QWidget):
         self._bridge: Optional[BossBridge] = None
         self._running = False
         self._run_token = 0
+        self._target = 0
+        self._target_dialog = None
         self._loaded_initially = False
         self.test_mode = False
         self._pending_start_attempts = 0
@@ -473,7 +474,7 @@ class BossDeliveryPage(QWidget):
         title_box.addWidget(self._label("BOSS 投递", "bossTitle"))
         title_box.addWidget(
             self._label(
-                "只按嵌入式方向和薪资下限筛选；模型请求在桌面端 Python 中执行。",
+                "全国嵌入式软硬件均投，日薪 ≥ 200 元或月薪 ≥ 4000 元。方向不明确时用模型复核。",
                 "bossSub",
             )
         )
@@ -482,7 +483,7 @@ class BossDeliveryPage(QWidget):
         header.addWidget(self.chip, 0, Qt.AlignVCenter)
         self.start_button = QPushButton("开始投递")
         self.start_button.setObjectName("bossPrimary")
-        self.start_button.clicked.connect(self.start_delivery)
+        self.start_button.clicked.connect(self.request_delivery)
         header.addWidget(self.start_button)
         self.stop_button = QPushButton("停止")
         self.stop_button.setObjectName("bossDanger")
@@ -570,10 +571,11 @@ class BossDeliveryPage(QWidget):
         self.stats_label = self._label("已沟通 0 · 已跳过 0 · 失败 0", "bossStats")
         stats_row.addWidget(self.stats_label)
         stats_row.addStretch()
-        clear_button = QPushButton("清空日志")
-        clear_button.setObjectName("bossTool")
-        clear_button.clicked.connect(self.clear_logs)
-        stats_row.addWidget(clear_button)
+        self.clear_button = QPushButton("清空")
+        self.clear_button.setObjectName("bossTool")
+        self.clear_button.setToolTip("清空表格、日志和计数，保留已沟通记录以免重复投递")
+        self.clear_button.clicked.connect(self.clear_logs)
+        stats_row.addWidget(self.clear_button)
         dock_layout.addLayout(stats_row)
         log_split = QSplitter(Qt.Horizontal)
         self.result_table = QTableWidget(0, 4)
@@ -606,7 +608,10 @@ class BossDeliveryPage(QWidget):
 
         self._update_config_hint()
         self._update_controls()
-        self._log("页面已就绪。首次使用请点击“投递设置”填写 API Key，然后登录 BOSS。")
+        if self.settings.api_key:
+            self._log("页面已就绪。API Key 已保存在本机，登录 BOSS 后即可开始投递。")
+        else:
+            self._log("页面已就绪。未配置 Key，仅按本地规则筛选嵌入式软硬件岗位。")
 
     @staticmethod
     def _label(text, object_name="", word_wrap=False):
@@ -629,7 +634,8 @@ class BossDeliveryPage(QWidget):
 
     def _update_controls(self):
         running = self._running
-        self.start_button.setEnabled(not running)
+        self.start_button.setEnabled(not running and self._target_dialog is None)
+        self.clear_button.setEnabled(not running and self._target_dialog is None)
         self.stop_button.setEnabled(running)
         self.start_button.setText("投递中…" if running else "开始投递")
         if running:
@@ -640,8 +646,9 @@ class BossDeliveryPage(QWidget):
             self._set_chip("助手已注入", "ready")
 
     def _update_stats(self):
+        goal = f"/{self._target}" if self._target else ""
         self.stats_label.setText(
-            f"已沟通 {self._stats.get('greeted', 0)} · "
+            f"已沟通 {self._stats.get('greeted', 0)}{goal} · "
             f"已跳过 {self._stats.get('skipped', 0)} · "
             f"失败 {self._stats.get('failed', 0)}"
         )
@@ -684,7 +691,7 @@ class BossDeliveryPage(QWidget):
             self._bridge.logMessage.connect(self._log_from_js)
             self._bridge.jobResultMessage.connect(self._on_job_result)
             self._bridge.stateMessage.connect(self._on_js_state)
-            self._bridge.startRequested.connect(self.start_delivery)
+            self._bridge.startRequested.connect(self.request_delivery)
             self._bridge.stopRequested.connect(lambda: self.stop_delivery("页面面板停止"))
             self._channel.registerObject("boss", self._bridge)
             self._page.setWebChannel(self._channel)
@@ -767,7 +774,7 @@ class BossDeliveryPage(QWidget):
 
     def _js_config(self) -> dict:
         return {
-            "maxJobs": self.settings.max_jobs,
+            "targetJobs": self._target or self.settings.max_jobs,
             "interval": self.settings.interval_ms,
             "minDaily": DAILY_MIN,
             "minMonthly": MONTHLY_MIN,
@@ -810,6 +817,10 @@ class BossDeliveryPage(QWidget):
         self.url_edit.blockSignals(False)
 
     def _on_load_started(self):
+        if self._target_dialog is not None:
+            self._target_dialog.reject()
+        if self._running:
+            self.stop_delivery("网页重新加载")
         self._set_chip("网页加载中…")
 
     def _on_load_finished(self, ok):
@@ -843,22 +854,52 @@ class BossDeliveryPage(QWidget):
 
     # ---------------- 任务控制 ----------------
 
-    def start_delivery(self):
+    def request_delivery(self):
+        """桌面和网页共用同一个数量弹窗，取消不改变上一轮结果。"""
+        if self._running or self._target_dialog is not None:
+            return
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("本次投递目标")
+        dialog.setInputMode(QInputDialog.IntInput)
+        dialog.setIntRange(1, 50)
+        dialog.setIntValue(self.settings.max_jobs)
+        dialog.setLabelText(
+            "目标投递数量（1–50）\n只计成功沟通，跳过和失败不占名额。\n"
+            "搜索范围为全国。遇到重复岗位或列表用完时，点「清空」刷新，其他筛选可能重置。\n"
+            "达到目标或刷新后没有新岗位时停止。"
+        )
+        dialog.setOkButtonText("开始投递")
+        dialog.setCancelButtonText("取消")
+        self._target_dialog = dialog
+        self._update_controls()
+
+        def finish(result):
+            self._target_dialog = None
+            target = dialog.intValue()
+            dialog.deleteLater()
+            self._update_controls()
+            if result == QDialog.Accepted:
+                self.start_delivery(target)
+
+        dialog.finished.connect(finish)
+        dialog.open()
+
+    def start_delivery(self, target=None):
         if not self._ensure_engine():
             return
         if self._running:
             self._log("任务已在运行，忽略重复启动。")
             return
+        self._update_config_hint()
         if not self.settings.api_key:
-            self._log("无法开始：请先在“投递设置”中填写 API Key。")
-            QMessageBox.information(self, "缺少 API Key", "请先点击“投递设置”填写 API Key。")
-            return
+            self._log("未配置 Key，本次仅使用本地规则，跳过方向不明确的岗位。")
+        self._target = self.settings.max_jobs if target is None else target
         self._run_token += 1
         self._running = True
         self._stats = {"greeted": 0, "skipped": 0, "failed": 0}
         self._update_stats()
         self._update_controls()
-        self._log(f"开始投递（任务 {self._run_token}）…")
+        self._log(f"开始投递（任务 {self._run_token}），目标成功沟通 {self._target} 个岗位。")
         self._pending_start_attempts = 0
         self._start_js()
 
@@ -870,7 +911,7 @@ class BossDeliveryPage(QWidget):
         (function () {{
           if (!window.__bossDesktopAgent) return "missing";
           window.__bossDesktopAgent.updateConfig({config});
-          window.__bossDesktopAgent.start();
+          window.__bossDesktopAgent.start({self._run_token});
           return "started";
         }})()
         """
@@ -928,6 +969,8 @@ class BossDeliveryPage(QWidget):
             data = json.loads(json_text)
         except (ValueError, TypeError):
             return
+        if str(data.get("runId")) != str(self._run_token):
+            return
         running = bool(data.get("running"))
         stats = data.get("stats")
         if isinstance(stats, dict):
@@ -937,15 +980,7 @@ class BossDeliveryPage(QWidget):
                 "failed": int(stats.get("failed", 0) or 0),
             }
             self._update_stats()
-        if running and not self._running:
-            # 页面内面板直接启动时，桌面端接管同一个任务。
-            self._running = True
-            try:
-                self._run_token = int(data.get("runId") or self._run_token)
-            except (TypeError, ValueError):
-                pass
-            self._update_controls()
-        elif not running and self._running:
+        if not running and self._running:
             self._running = False
             self._update_controls()
             self.deliveryFinished.emit(data)
@@ -1030,9 +1065,17 @@ class BossDeliveryPage(QWidget):
         self.result_table.scrollToBottom()
 
     def clear_logs(self):
+        if self._running:
+            return
         self.log_text.clear()
         self.result_table.setRowCount(0)
-        self._log("日志已清空。")
+        self._target = 0
+        self._stats = {"greeted": 0, "skipped": 0, "failed": 0}
+        self._update_stats()
+        if self._page is not None:
+            self._page.runJavaScript(
+                "window.__bossDesktopAgent && window.__bossDesktopAgent.clearResults()"
+            )
 
     def _mask(self, text) -> str:
         value = str(text or "")
@@ -1078,7 +1121,7 @@ class BossDeliveryPage(QWidget):
         max_jobs = QSpinBox()
         max_jobs.setRange(1, 50)
         max_jobs.setValue(self.settings.max_jobs)
-        form.addRow("单次最多处理", max_jobs)
+        form.addRow("默认投递目标", max_jobs)
         interval = QSpinBox()
         interval.setRange(800, 20000)
         interval.setSingleStep(100)
@@ -1086,7 +1129,7 @@ class BossDeliveryPage(QWidget):
         interval.setValue(self.settings.interval_ms)
         form.addRow("岗位间隔", interval)
         layout.addLayout(form)
-        layout.addWidget(self._label("筛选提示词（{jobTitle} / {jobDescription}）", "muted"))
+        layout.addWidget(self._label("方向不明确时的模型复核提示词（{jobTitle} / {jobDescription}）", "muted"))
         prompt_edit = QPlainTextEdit(self.settings.prompt)
         prompt_edit.setMinimumHeight(220)
         prompt_edit.setFont(QFont("Consolas", 10))

@@ -7,7 +7,7 @@
 (function () {
   "use strict";
 
-  var VERSION = "1.0.0-desktop";
+  var VERSION = "1.4.0-desktop";
   if (window.__bossDesktopAgent && window.__bossDesktopAgent.version === VERSION) {
     try {
       window.__bossDesktopAgent.ping();
@@ -38,7 +38,7 @@
     disposed: false,
     config: Object.assign(
       {
-        maxJobs: 10,
+        targetJobs: 10,
         interval: 2500,
         minDaily: 200,
         minMonthly: 4000,
@@ -201,7 +201,7 @@
 
   function onVerdict(requestId, runId, verdictJson) {
     var item = state.pending.get(String(requestId));
-    if (!item) return;
+    if (!item || String(state.runId) !== String(runId)) return;
     state.pending.delete(String(requestId));
     clearTimeout(item.timer);
     try {
@@ -308,7 +308,7 @@
     startBtn.textContent = "开始";
     startBtn.addEventListener("click", function () {
       if (state.bridge) state.bridge.requestStart();
-      else start();
+      else log("桌面桥接尚未连接，请稍后再试。");
     });
     var stopBtn = document.createElement("button");
     stopBtn.textContent = "停止";
@@ -372,10 +372,19 @@
     return cards.filter(Boolean);
   }
 
+  // BOSS kanzhun-mix 字体用 U+E031…U+E03A 显示 0…9。
+  // 只转换已核实的十个字符，未知字形交给薪资规则拒绝。
+  function readJobText(value) {
+    return String(value || "").replace(/[\ue031-\ue03a]/g, function (digit) {
+      return String(digit.charCodeAt(0) - 0xe031);
+    }).replace(/[\u200b-\u200d\ufeff]/g, "").trim();
+  }
+
   function cardTitle(card) {
     if (!card) return "未知职位";
-    var el = card.querySelector(".job-name, .job-title, [class*='job-name']");
-    if (el && el.textContent.trim()) return el.textContent.trim();
+    // .job-title 也包含 .job-salary，合并选择器会优先返回父节点。
+    var el = card.querySelector(".job-name, .job-name-text") || card.querySelector(".job-title");
+    if (el && el.textContent.trim()) return readJobText(el.textContent);
     return text(card.getAttribute("data-title") || "未知职位", 120);
   }
 
@@ -386,10 +395,10 @@
       ".job-salary, .salary, .salary-text, [class*='salary'], [class*='Salary']"
     );
     if (field) {
-      var direct = text(field.textContent, 80);
+      var direct = text(readJobText(field.innerText || field.textContent), 80);
       if (direct) return direct;
     }
-    var lines = String(card.innerText || "")
+    var lines = readJobText(card.innerText)
       .split(/\r?\n/)
       .map(function (line) { return line.trim(); })
       .filter(Boolean);
@@ -404,7 +413,7 @@
     if (!card) return "";
     try {
       if (card.dataset) {
-        var datasetId = card.dataset.jobid || card.dataset.lid || card.dataset.jobId;
+        var datasetId = card.dataset.jobid || card.dataset.jobId;
         if (datasetId) return String(datasetId);
         if (card.dataset.bossDesktopId) return String(card.dataset.bossDesktopId);
       }
@@ -417,10 +426,11 @@
       }
       var inner = card.querySelector("[data-jobid]");
       if (inner && inner.dataset && inner.dataset.jobid) return inner.dataset.jobid;
+      if (card.dataset && card.dataset.lid) return card.dataset.lid;
       var title = cardTitle(card);
       var company = card.querySelector(".company-name, .company-info .name");
       if (title) {
-        return (title + "|" + (company ? company.textContent.trim() : "")).slice(0, 120);
+        return [title, company ? company.textContent.trim() : "", getCardSalary(card)].join("|");
       }
     } catch (e) {}
     return "";
@@ -490,7 +500,6 @@
   // ---------------- 详情区 ----------------
 
   var DETAIL_SCOPES = [
-    ".job-detail-op",
     ".job-detail-box",
     ".job-detail-section",
     ".job-detail-container",
@@ -521,7 +530,7 @@
     if (!el) return false;
     if (
       el.querySelector(
-        ".job-sec-text, .position-name, [class*='job-desc'], [class*='position-name'], h1"
+        ".job-sec-text, .position-name, .job-name, [class*='job-desc'], [class*='position-name'], h1"
       )
     ) {
       return true;
@@ -566,22 +575,23 @@
 
   function readDetail() {
     var root = findDetailRoot();
-    if (!root) return { title: "", description: "", jobId: "", signature: "" };
+    if (!root) return { title: "", description: "", jobId: "" };
     var title = "";
     var titleSelectors = [".position-name", ".job-name", "h1", ".job-title"];
     for (var i = 0; i < titleSelectors.length; i++) {
       var titleEl = root.querySelector(titleSelectors[i]);
       if (titleEl && titleEl.textContent.trim()) {
-        title = titleEl.textContent.trim();
+        title = readJobText(titleEl.textContent);
         break;
       }
     }
     var descEl = root.querySelector(
-      ".job-sec-text, .job-detail-section .text, .job-detail-box .text, [class*='job-desc'], .text"
+      ".job-sec-text, .job-detail-body .desc, .job-detail-section .text, .job-detail-box .text, [class*='job-desc'], .text"
     );
-    var description = descEl ? descEl.textContent.trim() : "";
-    if (description.length < 20) description = (root.textContent || "").trim();
-    description = cleanDetail(description);
+    var description = descEl ? descEl.innerText : "";
+    var tags = root.querySelector(".job-label-list");
+    if (tags) description = tags.innerText + "\n" + description;
+    description = cleanDetail(readJobText(description));
     var jobId = "";
     if (root.dataset && root.dataset.jobid) jobId = String(root.dataset.jobid);
     if (!jobId) {
@@ -589,7 +599,7 @@
       if (inner && inner.dataset && inner.dataset.jobid) jobId = String(inner.dataset.jobid);
     }
     if (!jobId) {
-      var link = root.querySelector('a[href*="job_detail/"]');
+      var link = root.querySelector('a.more-job-btn[href*="job_detail/"], .job-name[href*="job_detail/"]');
       if (link) {
         var match = (link.getAttribute("href") || "").match(/job_detail\/([^.\/?#]+)\.html/);
         if (match) jobId = match[1];
@@ -599,39 +609,39 @@
       title: title,
       description: description,
       jobId: jobId,
-      signature: title + "\n" + description.slice(0, 200)
+      root: root,
+      salary: jobId ? "" : getCardSalary(root.querySelector(".job-detail-header") || root)
     };
   }
 
-  function sameTitle(a, b) {
-    var x = String(a || "").replace(/\s+/g, "");
-    var y = String(b || "").replace(/\s+/g, "");
-    if (!x || !y) return false;
-    return x === y || x.indexOf(y) === 0 || y.indexOf(x) === 0;
+  function matchesDetail(detail, jobId, title, salary) {
+    if (!detail.root) return false;
+    if (detail.jobId) return detail.jobId === jobId;
+    // 无 ID 时要求唯一的标题+薪资组合，防止同名卡片串岗。
+    if (!detail.title || detail.title !== title || !salary || detail.salary !== salary) return false;
+    return getJobCards().filter(function (card) {
+      return cardTitle(card) === title && getCardSalary(card) === salary;
+    }).length === 1;
   }
 
-  async function waitForDetail(title, prevSignature, jobId, runId) {
+  async function waitForDetail(title, salary, jobId, runId) {
     var deadline = Date.now() + 3500;
-    while (Date.now() < deadline) {
-      if (!isAlive(runId)) return null;
+    while (Date.now() < deadline && isAlive(runId)) {
       var detail = readDetail();
-      if (detail.jobId && jobId) {
-        if (detail.jobId === jobId) return detail;
-      } else if (detail.title && sameTitle(detail.title, title)) {
-        if (detail.signature !== prevSignature || Date.now() > deadline - 2900) {
-          return detail;
-        }
-      } else if (detail.signature && detail.signature !== prevSignature && !jobId) {
-        return detail;
-      }
+      if (matchesDetail(detail, jobId, title, salary)) return detail;
       await delay(120);
     }
-    var last = readDetail();
-    if (last.jobId && jobId && last.jobId !== jobId) {
-      last.stale = true;
-      last.description = "";
-    }
-    return last;
+    return null;
+  }
+
+  function detailChatButton(root) {
+    if (!root) return null;
+    var buttons = root.querySelectorAll(
+      ".op-btn-chat, .btn-startchat, .start-chat-btn, .job-detail-op a, .job-detail-op button, [ka*='job-detail-chat']"
+    );
+    return Array.from(buttons).find(function (btn) {
+      return btn.getClientRects().length && (isAlreadyGreeted(btn.textContent) || isGreetButton(btn.textContent));
+    });
   }
 
   // ---------------- 交互 ----------------
@@ -649,24 +659,77 @@
     }
   }
 
-  async function waitApplyResult(beforeText, button, timeout) {
-    var before = normalizeBtnText(beforeText);
-    var deadline = Date.now() + (timeout || 5000);
-    while (Date.now() < deadline) {
-      if (button && button.isConnected) {
-        var now = normalizeBtnText(button.textContent);
-        if (now && now !== before) return true;
-      }
-      var modal = document.querySelector(
-        '.greet-boss-dialog, .dialog-container, .dialog-wrap, [class*="greet"][class*="dialog"]'
-      );
-      if (modal) return true;
-      var toast = document.querySelector(".toast, .message-tip, .ui-tip, [class*='toast']");
-      if (toast && /成功|已发送|已投递|已沟通|打招呼|发送成功/.test(toast.textContent || "")) {
-        return true;
-      }
-      await delay(150);
+  var CHAT_DIALOG = [
+    ".zp-start-chat-greet-dialog", ".zp-start-chat-block-dialog", ".greet-boss-pop",
+    ".greet-boss-dialog", ".dialog-wrap", ".dialog-container", '[role="dialog"]'
+  ].join(", ");
+  var CHAT_SUCCESS = /已向BOSS发送(?:了)?消息|沟通成功|已发送|已投递|已沟通|打招呼成功|发送成功/i;
+
+  function isVisible(el) {
+    if (!el || !el.isConnected || !el.getClientRects().length || isOwnElement(el)) return false;
+    var style = getComputedStyle(el);
+    return style.visibility !== "hidden" && style.opacity !== "0";
+  }
+
+  function visibleDialogs() {
+    return Array.from(document.querySelectorAll(CHAT_DIALOG)).filter(isVisible);
+  }
+
+  function successToast() {
+    return Array.from(document.querySelectorAll(".toast, .message-tip, .ui-tip, [class*='toast']"))
+      .find(function (el) {
+        return isVisible(el) && CHAT_SUCCESS.test(normalizeBtnText(el.innerText));
+      });
+  }
+
+  function dialogConfirmsSend(dialog) {
+    // 只读标题，避免把招呼语、提示正文或“继续沟通”按钮误当成成功。
+    var heading = dialog.querySelector(
+      ".zp-start-chat-greet-header, .dialog-title, .dialog-header, [role='heading'], h2, h3"
+    );
+    var title = heading ? heading.innerText : (dialog.innerText || "").trim().split("\n")[0];
+    return CHAT_SUCCESS.test(normalizeBtnText(title));
+  }
+
+  async function stayOnList(dialog, runId) {
+    var stay = Array.from(dialog.querySelectorAll("a, button, [role='button'], .cancel-btn"))
+      .find(function (btn) {
+        return isVisible(btn) && normalizeBtnText(btn.innerText) === "留在此页";
+      });
+    if (!stay || !isAlive(runId)) return false;
+    stay.click();
+    for (var i = 0; i < 15 && isAlive(runId); i++) {
+      await delay(100);
+      if (!isVisible(dialog)) return true;
     }
+    return false;
+  }
+
+  async function waitApplyResult(button, runId, oldToast) {
+    var deadline = Date.now() + 8000;
+    var confirmedAt = 0;
+    while (Date.now() < deadline && isAlive(runId)) {
+      var dialogs = visibleDialogs();
+      var receipt = dialogs.find(dialogConfirmsSend);
+      if (receipt) {
+        var closed = await stayOnList(receipt, runId);
+        return { ok: true, blocked: !closed };
+      }
+      // 按钮可能先变成“继续沟通”，稍后才显示成功弹窗。
+      if (!confirmedAt) {
+        var toast = successToast();
+        if ((button.isConnected && isAlreadyGreeted(button.textContent)) ||
+            (toast && toast !== oldToast)) confirmedAt = Date.now();
+      }
+      if (confirmedAt && Date.now() - confirmedAt >= 800 && !dialogs.length) break;
+      await delay(100);
+    }
+    return { ok: !!confirmedAt, blocked: visibleDialogs().length > 0 };
+  }
+
+  function checkListReady() {
+    if (!visibleDialogs().length) return true;
+    stop("页面有未关闭的弹窗，请先核对消息并手动处理，再重新开始");
     return false;
   }
 
@@ -687,12 +750,14 @@
     try {
       localStorage.setItem(
         CONTACTED_KEY,
-        JSON.stringify(Array.prototype.slice.call(set).slice(-500))
+        JSON.stringify(Array.from(set).slice(-500))
       );
     } catch (e) {}
   }
 
   // ---------------- 单个岗位 ----------------
+
+  var DUPLICATE = "duplicate";
 
   async function processOneJob(card, index, total, runId) {
     if (!card || !isAlive(runId)) return false;
@@ -703,77 +768,36 @@
     var label = "[" + (index + 1) + "/" + total + "] " + title + (salary ? " · " + salary : "");
     log(label + " | 岗位标识 " + jobId + " | 卡片薪资 " + (salary || "未读到"));
 
-    if (isCardAlreadyGreeted(liveCard)) {
+    function duplicate(reason) {
       state.stats.skipped++;
       updateStats();
-      var skipRow = addResult({
-        title: title,
-        salary: salary,
-        decision: "跳过",
-        reason: "已沟通过",
-        result: "未沟通",
-        jobId: jobId
-      });
-      log(label + " ❌ 跳过：" + skipRow.reason);
-      return false;
+      addResult({ title: title, salary: salary, decision: "跳过", reason: reason, result: "未沟通", jobId: jobId });
+      log(label + " 跳过：" + reason);
+      return DUPLICATE;
     }
-    if (loadContacted().has(String(jobId))) {
-      state.stats.skipped++;
-      updateStats();
-      addResult({
-        title: title,
-        salary: salary,
-        decision: "跳过",
-        reason: "本地记录已沟通过",
-        result: "未沟通",
-        jobId: jobId
-      });
-      log(label + " ❌ 跳过：本地记录已沟通过");
-      return false;
-    }
+    if (isCardAlreadyGreeted(liveCard)) return duplicate("已沟通过");
+    if (loadContacted().has(String(jobId))) return duplicate("本地记录已沟通过");
 
-    var prevSignature = readDetail().signature;
     try {
       liveCard.scrollIntoView({ behavior: "smooth", block: "center" });
     } catch (e) {}
     await delay(250);
+    if (!isAlive(runId)) return false;
     simulateClick(liveCard);
-    var detail = await waitForDetail(title, prevSignature, jobId, runId);
+    var detail = await waitForDetail(title, salary, jobId, runId);
     await delay(200);
     if (!isAlive(runId)) {
       log(label + " 已停止，未发起判定。");
       return false;
     }
-    if (detail && detail.jobId) {
-      log(
-        label +
-          " 详情关联：" +
-          detail.jobId +
-          (detail.stale ? "（未切到本岗位，正文已丢弃）" : "")
-      );
-    } else if (detail && detail.title) {
-      log(label + " 详情关联：标题匹配（页面未提供 jobId）");
+    if (detail) {
+      log(label + " 详情关联：" + (detail.jobId || "唯一标题和薪资匹配"));
     } else {
-      log(label + " 未读到详情正文，按卡片标题与薪资判断");
+      log(label + " 详情未与本岗位关联，仅使用当前卡片");
     }
-
-    var description = detail && !detail.stale ? detail.description : "";
-    var hasCardFacts = Boolean(title && salary);
-    if ((!description || description.length < 20) && !hasCardFacts) {
-      state.stats.failed++;
-      updateStats();
-      addResult({
-        title: title,
-        salary: salary,
-        decision: "失败",
-        reason: "没抓到岗位要求，跳过以免误判",
-        result: "未沟通",
-        jobId: jobId
-      });
-      log(label + " ⚠ 没抓到岗位要求，跳过以免误判");
-      return false;
-    }
-
+    var detailButton = detail && detailChatButton(detail.root);
+    if (detailButton && isAlreadyGreeted(detailButton.textContent)) return duplicate("已沟通过");
+    var description = detail ? detail.description : "";
     var payload = {
       jobId: jobId,
       title: title,
@@ -812,20 +836,33 @@
     }
 
     log(label + " ✅ 通过：" + verdict.reason);
-    var chatBtn = getCardChatButton(liveCard);
-    if (!chatBtn || !isGreetButton(chatBtn.textContent)) {
-      var detailBtn = null;
-      var detailRoot = findDetailRoot();
-      if (detailRoot) {
-        var candidates = detailRoot.querySelectorAll("a.op-btn-chat, .btn-startchat, a[href*='chat']");
-        for (var i = 0; i < candidates.length; i++) {
-          if (isGreetButton(candidates[i].textContent)) {
-            detailBtn = candidates[i];
-            break;
-          }
-        }
-      }
-      if (detailBtn) chatBtn = detailBtn;
+    // 给桌面端已排队的停止事件留出处理时间，再重新读取卡片和按钮。
+    await delay(150);
+    if (!isAlive(runId)) {
+      log(label + " 已停止，未点击沟通。");
+      return false;
+    }
+    // 异步等待期间列表可能重新渲染，用户也可能切换了右侧岗位。
+    var current = findCardById(jobId);
+    var latest = readDetail();
+    var bound = matchesDetail(latest, jobId, title, salary);
+    var detailBtn = bound ? detailChatButton(latest.root) : null;
+    var chatBtn = getCardChatButton(current);
+    var skipReason = "";
+    if (!current || title !== cardTitle(current) || salary !== getCardSalary(current)) {
+      skipReason = "卡片已变化，取消沟通";
+    } else if (isCardAlreadyGreeted(current) || (detailBtn && isAlreadyGreeted(detailBtn.textContent))) {
+      return duplicate("已沟通过");
+    } else if (!chatBtn || !isGreetButton(chatBtn.textContent)) {
+      if (!bound) skipReason = "详情未与本岗位关联，取消沟通";
+      chatBtn = detailBtn;
+    }
+    if (skipReason) {
+      state.stats.skipped++;
+      updateStats();
+      addResult({ title: title, salary: salary, decision: "跳过", reason: skipReason, result: "未沟通", jobId: jobId });
+      log(label + " 跳过：" + skipReason);
+      return false;
     }
     if (!chatBtn) {
       state.stats.failed++;
@@ -860,12 +897,16 @@
       return false;
     }
 
-    var before = normalizeBtnText(chatBtn.textContent);
+    if (!checkListReady()) return false;
+    if (!checkNationwide()) return false;
+    var oldToast = successToast();
     simulateClick(chatBtn);
-    var ok = await waitApplyResult(before, chatBtn, 5000);
+    var outcome = await waitApplyResult(chatBtn, runId, oldToast);
+    var ok = outcome.ok;
+    if (ok) markContacted(jobId);
+    if (!isAlive(runId)) return ok;
     if (ok) {
       state.stats.greeted++;
-      markContacted(jobId);
       updateStats();
       addResult({
         title: title,
@@ -876,6 +917,7 @@
         jobId: jobId
       });
       log(label + " 沟通已发起。");
+      if (outcome.blocked) stop("消息已发送，成功弹窗未关闭，请手动选择“留在此页”");
       return true;
     }
     state.stats.failed++;
@@ -889,20 +931,126 @@
       jobId: jobId
     });
     log(label + " 沟通结果未知：没检测到按钮变化或成功提示。");
+    stop("请先在 BOSS 消息中核对本岗位，避免重复沟通");
     return false;
   }
 
   // ---------------- 运行控制 ----------------
 
-  async function start() {
+  // 仅操作职位筛选栏，搜索历史、聊天记录等位置也有同名的“清空”。
+  function findFilterReset() {
+    var buttons = document.querySelectorAll(
+      '.filter-condition [ka="empty-filter"], .filter-condition-inner .clear-search-btn'
+    );
+    return Array.from(buttons).find(function (el) {
+      return isVisible(el) && normalizeBtnText(el.innerText) === "清空" &&
+        !el.disabled && el.getAttribute("aria-disabled") !== "true";
+    });
+  }
+
+  function unseenCards(seen) {
+    var ids = new Set();
+    return getJobCards().filter(function (card, index) {
+      var id = ensureCardId(card, index);
+      if (seen.has(id) || ids.has(id)) return false;
+      ids.add(id);
+      return true;
+    });
+  }
+
+  function cityLabel() {
+    return document.querySelector(".filter-condition .cur-city-label");
+  }
+
+  function nationwide() {
+    var label = cityLabel();
+    if (state.config.testMode && location.protocol === "file:") {
+      return !label || normalizeBtnText(label.innerText) === "全国";
+    }
+    return label && normalizeBtnText(label.innerText) === "全国" &&
+      new URLSearchParams(location.search).get("city") === "100010000";
+  }
+
+  function checkNationwide() {
+    if (nationwide()) return true;
+    stop("未确认全国范围，请打开 BOSS 职位页后重试");
+    return false;
+  }
+
+  async function selectNationwide(runId) {
+    if (nationwide()) return true;
+    var deadline = Date.now() + 8000;
+    var opened = false, selected = false;
+    while (isAlive(runId) && Date.now() < deadline) {
+      if (nationwide()) return true;
+      var label = cityLabel();
+      var option = Array.from(document.querySelectorAll(".city-select-dialog .city-list-hot li"))
+        .find(function (el) { return isVisible(el) && normalizeBtnText(el.innerText) === "全国"; });
+      if (option && !selected) {
+        selected = true;
+        option.click();
+        log("已选择全国，等待职位列表更新。");
+      } else if (!opened && !selected && isVisible(label) && normalizeBtnText(label.innerText) !== "全国") {
+        opened = true;
+        label.click();
+      }
+      await delay(150);
+    }
+    if (isAlive(runId)) checkNationwide();
+    return false;
+  }
+
+  async function refreshJobs(seen, runId, duplicate) {
+    // 滚动时列表可能已经自动追加了卡片，先保留这些岗位。
+    var added = unseenCards(seen);
+    if (!duplicate && added.length) return added;
+    var reset = findFilterReset();
+    if (!reset) {
+      log("未找到职位筛选栏的“清空”按钮，" + (added.length ? "继续检查剩余岗位。" : "无法刷新岗位。"));
+      return added;
+    }
+    if (!isAlive(runId) || !checkListReady()) return [];
+    log((duplicate ? "遇到重复岗位" : "当前列表已检查完") + "，点击筛选栏“清空”刷新岗位。");
+    reset.click();
+    // 清空会把全国切回定位城市。等页面更新，重新选择全国后再读取卡片。
+    await delay(500);
+    if (!isAlive(runId) || !await selectNationwide(runId)) return [];
+    var deadline = Date.now() + 8000;
+    var lastIds = "";
+    var stableSince = 0;
+    while (isAlive(runId) && Date.now() < deadline) {
+      await delay(200);
+      if (!isAlive(runId)) return [];
+      if (!nationwide()) {
+        if (!await selectNationwide(runId)) return [];
+        lastIds = "";
+        continue;
+      }
+      var fresh = unseenCards(seen);
+      var ids = fresh.map(getCardJobId).join("\n");
+      if (ids !== lastIds) {
+        lastIds = ids;
+        stableSince = Date.now();
+      } else if (fresh.length && Date.now() - stableSince >= 800) {
+        return fresh;
+      }
+    }
+    if (isAlive(runId)) log("刷新后未发现新岗位，停止换批。");
+    return [];
+  }
+
+  async function start(runToken) {
     if (state.disposed) return;
     if (state.running) {
       log("任务已在运行，忽略重复启动。");
       return;
     }
+    state.runId = runToken || state.runId + 1;
+    var runId = state.runId;
     if (!state.bridge && !state.testBridge) {
       for (var wait = 0; wait < 20 && !state.bridge && !state.testBridge; wait++) {
         await delay(150);
+        if (runId !== state.runId) return;
       }
     }
     if (!isBossPage() || !isJobListPage()) {
@@ -916,64 +1064,104 @@
       return;
     }
     ensurePanel();
-    var cards = getJobCards();
-    if (!cards.length) {
-      log("页面上没有找到职位卡片，请确认职位列表已加载。");
-      notifyState("没有岗位卡片");
-      return;
-    }
     state.running = true;
-    state.runId++;
-    var runId = state.runId;
     state.stats = { greeted: 0, skipped: 0, failed: 0 };
     updateStats();
-    var maxJobs = Math.max(1, Math.min(50, Number(state.config.maxJobs) || 10));
+    if (!nationwide()) {
+      if (!await selectNationwide(runId)) return;
+      await delay(1000);
+      if (!isAlive(runId) || !checkNationwide()) return;
+    }
+    var cards = getJobCards();
+    if (!cards.length) {
+      stop("页面上没有找到职位卡片，请确认职位列表已加载。");
+      return;
+    }
+    var target = Math.max(1, Math.min(50, Number(state.config.targetJobs) || 10));
     var interval = state.config.testMode
       ? Math.max(0, Number(state.config.interval) || 0)
       : Math.max(800, Number(state.config.interval) || 2500);
-    var total = Math.min(cards.length, maxJobs);
-    log("开始投递：共 " + cards.length + " 张卡片，本次最多处理 " + total + " 个。");
+    var total = cards.length;
+    log("开始投递：已加载 " + total + " 个岗位，目标成功沟通 " + target + " 个。");
     notifyState("投递中");
 
-    for (var i = 0; i < total; i++) {
-      if (!isAlive(runId)) break;
-      try {
-        await processOneJob(cards[i], i, total, runId);
-      } catch (e) {
-        state.stats.failed++;
-        updateStats();
-        log("处理第 " + (i + 1) + " 个岗位出错：" + e.message);
+    var seen = new Set();
+    var batch = 1;
+    while (isAlive(runId) && cards.length && state.stats.greeted < target) {
+      total = cards.length;
+      var duplicate = false;
+      for (var i = 0; i < total; i++) {
+        if (!isAlive(runId) || !checkNationwide() || !checkListReady()) break;
+        var id = ensureCardId(cards[i], i);
+        if (seen.has(id)) {
+          duplicate = true;
+          break;
+        }
+        seen.add(id);
+        try {
+          var result = await processOneJob(cards[i], i, total, runId);
+          if (result === DUPLICATE) {
+            duplicate = true;
+            break;
+          }
+        } catch (e) {
+          state.stats.failed++;
+          updateStats();
+          log("处理第 " + (i + 1) + " 个岗位出错：" + e.message);
+        }
+        if (!isAlive(runId) || state.stats.greeted >= target) break;
+        if (i + 1 < total) await delay(interval);
       }
-      if (!isAlive(runId)) break;
+      if (!isAlive(runId) || state.stats.greeted >= target) break;
+      try {
+        cards = await refreshJobs(seen, runId, duplicate);
+      } catch (e) {
+        log("刷新职位列表失败：" + e.message);
+        break;
+      }
+      if (!isAlive(runId) || !cards.length) break;
+      batch++;
+      log("第 " + batch + " 批待检查 " + cards.length + " 个岗位，累计沟通 " +
+        state.stats.greeted + "/" + target + "。");
       await delay(interval);
     }
     if (isAlive(runId)) {
       state.running = false;
-      state.runId++;
+      var summary = state.stats.greeted >= target ? "已达到投递目标" : "已检查完当前列表，未达到目标";
       log(
-        "本次运行结束：沟通 " +
-          state.stats.greeted +
+        summary + "。本次运行结束：沟通 " +
+          state.stats.greeted + "/" + target +
           "，跳过 " +
           state.stats.skipped +
           "，失败 " +
           state.stats.failed +
           "。"
       );
-      notifyState("已结束");
+      notifyState(summary);
     }
   }
 
   function stop(reason) {
     if (!state.running) {
+      state.runId++;
       log("当前没有运行中的任务。");
       setPanelStatus("未运行");
       return;
     }
     state.running = false;
-    state.runId++;
     cancelPending(reason || "已停止");
     log("已停止：" + (reason || "用户停止") + "。未完成的判定结果不会再触发沟通。");
     notifyState("已停止");
+    state.runId++;
+  }
+
+  function clearResults() {
+    if (state.running) return;
+    state.logs.length = 0;
+    state.results.length = 0;
+    state.stats = { greeted: 0, skipped: 0, failed: 0 };
+    renderPanelLog();
+    setPanelStatus("就绪");
   }
 
   function updateConfig(config) {
@@ -1037,6 +1225,7 @@
     start: start,
     stop: stop,
     updateConfig: updateConfig,
+    clearResults: clearResults,
     dispose: dispose,
     isReady: function () {
       return !!(state.bridge || state.testBridge);

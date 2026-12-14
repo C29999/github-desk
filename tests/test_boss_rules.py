@@ -60,6 +60,10 @@ class SalaryTests(unittest.TestCase):
         self.assertFalse(info.ok)
         self.assertIn("上限", info.reason)
 
+    def test_incomplete_or_upper_only(self):
+        for salary in ("-8K", "\ue099-15K", "□-6K", "至高8K", "250元/天以下", "-K·薪"):
+            self.assertFalse(parse_salary(salary).ok, salary)
+
     def test_yuan_month_and_annual_units(self):
         self.assertEqual(parse_salary("4000-8000元/月").low, 4000)
         self.assertTrue(parse_salary("20-30万/年").ok)
@@ -80,6 +84,18 @@ class DirectionTests(unittest.TestCase):
     def test_non_embedded_is_rejected(self):
         ok, _, _ = detect_direction("Java 后端工程师", "负责服务端接口")
         self.assertFalse(ok)
+
+    def test_software_hardware_and_mixed_language(self):
+        for title, desc in [
+            ("PCB嵌入式开发工程师", ""), ("嵌入式硬件测试工程师", ""),
+            ("硬件工程师", "负责基于STM32F407的原理图设计"),
+            ("电子工程师", "负责MCU选型及PCB布线"), ("Embedded硬件FAE", ""),
+            ("硬件工程师", "控制板设计及软硬件联调"), ("固件测试", ""),
+            ("驱动工程师", "负责BSP开发"), ("硬件工程师", "ESP32硬件调试"),
+        ]:
+            with self.subTest(title=title, desc=desc):
+                self.assertTrue(judge_locally(title, "4K", desc)["match"])
+        self.assertFalse(judge_locally("硬件工程师", "6K", "电脑装机")["match"])
 
     def test_embedded_sales_is_rejected(self):
         ok, reason, _ = detect_direction("嵌入式产品销售", "负责客户拓展")

@@ -1,8 +1,7 @@
 @echo off
 cd /d "%~dp0"
-if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" github_manager.py
+if exist ".venv\Scripts\pythonw.exe" (
+    start "" ".venv\Scripts\pythonw.exe" "app.py" %*
 ) else (
-    python github_manager.py
+    start "" pythonw.exe "app.py" %*
 )
-if errorlevel 1 pause
