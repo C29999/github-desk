@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""学习通页面：把原来的独立扫码登录浏览器并入 Codex 控制台。
+"""学习通页面：把原来的独立扫码登录浏览器并入春之雪工具库。
 
 设计要点：
 - QWebEngineProfile 使用固定磁盘目录，扫码登录后 Cookie 跨重启保留。
@@ -54,6 +54,7 @@ QLabel#cxChip { color: #276654; background: #e2f4e9; border-radius: 9px; padding
 QLabel#cxChip[state="busy"] { color: #7a5510; background: #fdf3dc; }
 QLabel#cxChip[state="error"] { color: #9c2f38; background: #fbe7e9; }
 QLabel#cxHint { color: #566d70; font-size: 12px; }
+#cxTranscript { background: #f8fbfa; border: 1px solid #d6e2df; border-radius: 8px; padding: 9px; font-size: 14px; }
 #cxCard QListWidget, #cxCard QPlainTextEdit { background: #f8fbfa; border: 1px solid #d6e2df; border-radius: 7px; padding: 5px; font-size: 13px; }
 #cxCard QListWidget::item { padding: 6px; }
 #cxCard QListWidget::item:selected { background: #def1ea; color: #163b35; border-radius: 5px; }
@@ -354,6 +355,7 @@ class ChaoxingPage(QWidget):
     def shutdown(self):
         if self.assistant:
             self.assistant.timer.stop()
+            self.assistant.stop_chat()
             self.assistant.reset()
         if self._view is not None:
             try:

@@ -1359,7 +1359,7 @@ class MainWindow(QMainWindow):
 
     def _build_chaoxing_page(self):
         page, layout, _ = self._page_shell(
-            "学习通", "扫码登录后打开作业或考试，学习助手会自动读取当前页。")
+            "学习通", "打开作业或考试查看题目，切换到「学习对话」提问或整理复习资料。")
         if ChaoxingPage is None:
             detail = QLabel(
                 "学习通网页组件不可用，请安装与 PyQt5 匹配的 PyQtWebEngine：\n"
@@ -1447,6 +1447,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
         self.nav_buttons[self.NAV[index][0]].setChecked(True)
         key = self.NAV[index][0]
+        self.status.setText(self.NAV[index][1])
         if key == "models" and time.time() - self._last_scan > 30:
             self._start_scan()
         if key == "github":
@@ -1455,6 +1456,7 @@ class MainWindow(QMainWindow):
             self.boss_page.activate()
         if key == "chaoxing" and self.chaoxing_page is not None:
             self.chaoxing_page.activate()
+            self.status.setText("学习通 · " + self.chaoxing_page.chip.text())
 
     def _on_chaoxing_status(self, text: str) -> None:
         if self.stack.currentWidget() is self.page_chaoxing:
@@ -1468,6 +1470,8 @@ class MainWindow(QMainWindow):
             )
 
     def _on_boss_delivery_finished(self, data) -> None:
+        if self.stack.currentWidget() is not self.page_boss:
+            return
         stats = data.get("stats") if isinstance(data, dict) else None
         if isinstance(stats, dict):
             self.status.setText(

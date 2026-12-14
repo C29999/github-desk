@@ -141,6 +141,29 @@
         return {items, rows, version};
     }
     window.cxStudy = {
+        material(summary) {
+            if (!document.body || first(document, "input[type=password]")) return "";
+            const docs = [document];
+            for (const doc of docs) {
+                const selected = doc.getSelection()?.toString().trim();
+                if (selected) return selected;
+                for (const frame of all(doc, "iframe").filter(shown)) {
+                    const inner = frame.contentDocument;
+                    if (inner?.body && !inner.body.isContentEditable && !first(inner, "input[type=password]")) {
+                        docs.push(inner);
+                    }
+                }
+            }
+            if (!summary) return "";
+            const questions = read().filter(item => item.choices);
+            if (questions.length) {
+                return questions.map(({data}) => [data.stem, ...data.options].join("\n")).join("\n\n");
+            }
+            const articles = docs.flatMap(doc => all(doc,
+                "article,.chapter-content,.chapterContent,.course-content,.ans-cc,.rich-text,.reading-content"
+            )).filter(shown);
+            return articles.map(el => el.innerText.trim()).sort((a, b) => b.length - a.length)[0] || "";
+        },
         read() {
             const {rows, version} = scan();
             return {rows, version};
