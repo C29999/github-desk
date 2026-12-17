@@ -2,13 +2,14 @@
 # -*- coding: utf-8 -*-
 """春之雪工具库。
 
-六个页面：
+七个页面：
   会话监控  —— 当前会话的 token 消耗、输出速率、上下文占用（含会话排行）
   模型统计  —— 按模型聚合全部历史会话的 token 用量
   技能库    —— 本地 skills 一览
   BOSS 投递 —— 内嵌 BOSS 直聘，按嵌入式方向和薪资筛选后发起沟通
   GitHub    —— 内嵌仓库管理与提交分支图（复用 github_manager）
   学习通    —— 内嵌超星学习通，扫码登录后浏览课程、作业与考试
+  串口上位机 —— ESP32-P4/C5 日志、下载模式识别与 C5 固件烧录
 """
 
 from __future__ import annotations
@@ -950,6 +951,7 @@ class MainWindow(QMainWindow):
         ("boss", "BOSS 投递"),
         ("github", "GitHub 仓库"),
         ("chaoxing", "学习通"),
+        ("esp", "串口上位机"),
     ]
 
     def __init__(self, watch: Path | None = None):
@@ -1055,8 +1057,9 @@ class MainWindow(QMainWindow):
         self.page_boss = self._build_boss_page()
         self.page_github = self._build_github_page()
         self.page_chaoxing = self._build_chaoxing_page()
+        self.page_esp = self._build_esp_page()
         for page in (self.page_monitor, self.page_models, self.page_skills,
-                     self.page_boss, self.page_github, self.page_chaoxing):
+                     self.page_boss, self.page_github, self.page_chaoxing, self.page_esp):
             self.stack.addWidget(page)
 
         bottom = QFrame()
@@ -1357,6 +1360,23 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.gh_placeholder, 1)
         return page
 
+    def _build_esp_page(self):
+        try:
+            from esp_page import EspPage
+        except ImportError as exc:
+            self.esp_page = None
+            page, layout, _ = self._page_shell("串口上位机", "请检查 PyQt5 串口组件或重新安装项目依赖。")
+            layout.addWidget(QLabel(str(exc)))
+            layout.addStretch(1)
+            return page
+        self.esp_page = EspPage()
+        self.esp_page.statusChanged.connect(self._esp_status)
+        return self.esp_page
+
+    def _esp_status(self, message):
+        if self.stack.currentWidget() is self.page_esp:
+            self.status.setText(message)
+
     def _build_chaoxing_page(self):
         page, layout, _ = self._page_shell(
             "学习通", "打开作业或考试查看题目，切换到「学习对话」提问或整理复习资料。")
@@ -1450,6 +1470,9 @@ class MainWindow(QMainWindow):
         self.status.setText(self.NAV[index][1])
         if key == "models" and time.time() - self._last_scan > 30:
             self._start_scan()
+        if key == "esp" and self.esp_page is not None:
+            self.status.setText("P4 / C5 需手动接线切换  ·  仅可烧录 C5  ·  切换页面继续监听")
+            self.status.setToolTip("")
         if key == "github":
             self._ensure_github()
         if key == "boss" and self.boss_page is not None:
@@ -1583,7 +1606,8 @@ class MainWindow(QMainWindow):
             self.session = self.current_path = None
             self.session_title.setText("近三天没有活动会话")
             self.session_sub.clear()
-            self.status.setText("等待会话活动")
+            if self.stack.currentWidget() is not self.page_esp:
+                self.status.setText("等待会话活动")
             for card in (self.card_total, self.card_ctx, self.card_rate, self.card_turn):
                 card.set("—")
             self.card_ctx.bar.set_pct(0)
@@ -1622,7 +1646,8 @@ class MainWindow(QMainWindow):
         self.session_title.setText(
             elide(self.session_combo.currentText() or path.stem, 60) if index >= 0 else path.stem)
         self.session_sub.setText("正在读取会话…")
-        self.status.setText("正在加载监控明细…")
+        if self.stack.currentWidget() is not self.page_esp:
+            self.status.setText("正在加载监控明细…")
         reader = SessionReader(path, self)
         self._active_reader = reader
         self._readers.add(reader)
@@ -1640,7 +1665,8 @@ class MainWindow(QMainWindow):
             self._active_reader = None
             if reader.error:
                 self.session_title.setText("无法读取会话")
-                self.status.setText(reader.error)
+                if self.stack.currentWidget() is not self.page_esp:
+                    self.status.setText(reader.error)
             else:
                 self.session = reader.data
                 self.offset = reader.offset
@@ -1731,9 +1757,9 @@ class MainWindow(QMainWindow):
         self.table.scrollToBottom()
 
         stamp = session.last_ts.strftime("%H:%M:%S") if session.last_ts else "—"
-        if self.stack.currentWidget() not in (self.page_boss, self.page_chaoxing):
+        if self.stack.currentWidget() not in (self.page_boss, self.page_chaoxing, self.page_esp):
             self.status.setText(f"监控采样  {len(session.events)}   ·   最近采样  {stamp}")
-        self.status.setToolTip(str(self.current_path))
+            self.status.setToolTip(str(self.current_path))
 
     # ---- 聚合统计 ---------------------------------------------------------
 
@@ -2014,6 +2040,13 @@ class MainWindow(QMainWindow):
             self._start_scan()
 
     def closeEvent(self, event):
+        if self.esp_page is not None and self.esp_page.installing:
+            event.ignore()
+            self.switch_page([k for k, _ in self.NAV].index("esp"))
+            self.status.setText("正在处理 C5 固件，请保持供电，待操作结束再关闭窗口。")
+            return
+        if self.esp_page is not None:
+            self.esp_page.shutdown()
         if self.boss_page is not None:
             self.boss_page.shutdown()
         if self.chaoxing_page is not None:
@@ -2038,7 +2071,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="春之雪工具库")
     parser.add_argument("--session", type=Path, default=None)
     parser.add_argument("--page", default="monitor",
-                        choices=["monitor", "models", "skills", "boss", "github", "chaoxing"])
+                        choices=[key for key, _ in MainWindow.NAV])
+    parser.add_argument("--esp-target", choices=["P4", "C5"], default="P4")
+    parser.add_argument("--listen", help="仅在串口上位机页监听明确指定的端口，如 COM21")
     parser.add_argument("--shot", type=Path, default=None, help="渲染截图后退出")
     parser.add_argument("--delay", type=int, default=1400, help="截图前的等待毫秒数")
     args = parser.parse_args()
@@ -2060,6 +2095,10 @@ def main() -> int:
     if index:
         window.nav_buttons[args.page].setChecked(True)
         window.switch_page(index)
+    if args.page == "esp" and args.esp_target == "C5" and window.esp_page is not None:
+        window.esp_page.group.buttons()[1].click()
+    if args.page == "esp" and args.listen and not args.shot and window.esp_page is not None:
+        window.esp_page.start_port(args.listen)
 
     if args.shot:
         def capture():
